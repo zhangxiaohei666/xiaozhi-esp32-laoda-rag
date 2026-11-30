@@ -211,6 +211,22 @@ xiaozhi:
       # 单次重排超时：超时退回基线路径，绝不让重排拖住对话。
       timeout-ms: ${RAG_RERANK_TIMEOUT_MS:2000}
 
+    # 深度检索工具（knowledge_search_deep）：常规工具查不到时的补充查询。
+    #   ★ 0.50 拒答门不适用：deep 的触发条件就是"常规检索没找到"，而常规返空最常见的原因
+    #     正是"没有候选 ≥0.50"，deep 再过同一道门等于永远返回空。这里只留 0.35 召回门，
+    #     0.50/0.60 退到工具描述里由模型看首行分数自判。
+    deep:
+      # 关掉后 knowledge_search_deep 不注册，模型看不到这个工具。
+      enabled: ${RAG_DEEP_ENABLED:true}
+      # 召回条数：比常规 10 更宽，给重排更多候选；受 MAX_FETCH_K=50 封顶。
+      recall-k: ${RAG_DEEP_RECALL_K:20}
+      # 召回阈值：只决定"有没有候选可重排"，不是拒答线（拒答线仍是 retrieval.similarity-threshold）。
+      recall-threshold: ${RAG_DEEP_RECALL_THRESHOLD:0.35}
+      # 重排后注入条数。
+      top-k: ${RAG_DEEP_TOP_K:5}
+      # 是否必过重排：独立于 rerank.enabled —— 全局重排关着时 deep 仍要精排。
+      rerank-enabled: ${RAG_DEEP_RERANK_ENABLED:true}
+
     knowledge:
       # 知识库原文落盘目录。
       #   留空 → 自动取 ${xiaozhi.runtime.data-dir}/knowledge（推荐，一处配置管全部文件）
@@ -222,6 +238,24 @@ xiaozhi:
       # 入库追踪日志：打印解析预览、每次切块的原因、每块字数、payload 示例。
       # 只在读代码或排查入库问题时临时开启，平时保持 false 免得刷屏。
       debug-trace: ${KNOWLEDGE_DEBUG_TRACE:false}
+
+  # ------------------------------------------------------------
+  # 工具调用护栏（ToolCallGuard）
+  #
+  # 只限「同一个工具在同一轮里的次数」与「同参数重复」。
+  # 不管：该不该调（模型判断）、能不能调（权限与业务校验）、语义前提（深度检索的四条件门）。
+  # 所有配额都是每轮的：轮次号 = 一条用户消息，用户下一句话额度自动重置。
+  #
+  # ★ 这里刻意只有开关，没有配额数字。
+  #   配额是工具契约的一部分（检索 1 次 = 描述里的“两次落空即声明资料暂缺”），
+  #   放这里会出现两处真相，且单测断言的边界永远等于代码里的默认值。
+  #   数字固定在 ToolCallGuard 的常量里，改它必须同步改工具描述与单测。
+  #   将来做“按角色给不同额度”时再加，且应是 Map<roleId, quota>，不是四个全局数字。
+  # ------------------------------------------------------------
+  tool:
+    guard:
+      # 总开关。false = 恒放行，行为与加护栏之前完全一致。
+      enabled: ${TOOL_GUARD_ENABLED:true}
 
   # ------------------------------------------------------------
   # 图书馆座位（token 来自侧车，Java 侧只查询/提交，不碰 CAS 登录）

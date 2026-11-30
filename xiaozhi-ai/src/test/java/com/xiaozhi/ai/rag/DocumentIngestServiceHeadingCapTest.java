@@ -38,9 +38,8 @@ class DocumentIngestServiceHeadingCapTest {
     }
 
     @Test
-    @DisplayName("43 字标题挂在两层短标题下（4+4）：路径 54 字仍不触发截断（62 上限的意义）")
+    @DisplayName("整篇一块（ONE）时 heading 取文档标题，小节标题留在正文里")
     void longTitleUnderTreeUntouched() {
-        // 4 + 3 + 4 + 3 + 43 = 57 ≤ 62 → 不触发路径截断
         String md = String.join("\n",
                 "# 校务公开",
                 "## 通知公告",
@@ -50,11 +49,14 @@ class DocumentIngestServiceHeadingCapTest {
 
         List<DocumentIngestService.Chunk> chunks = DocumentIngestService.split(md);
 
+        // 2026-11-30 M1：标题不再作切点，整篇 ≤600 token 合成一块，
+        // heading 用文档标题而不是祖先链；深层小节标题仍在块正文里，检索不会丢。
         assertThat(chunks).hasSize(1);
         String heading = chunks.get(0).heading();
+        assertThat(heading).isEqualTo("校务公开");
         assertThat(heading.length()).isLessThanOrEqualTo(62);
-        assertThat(heading).startsWith("校务公开 > 通知公告 > ");    // 三层全保留
         assertThat(heading).doesNotContain("…");
+        assertThat(chunks.get(0).text()).contains(REAL_LONG_TITLE);
     }
 
     @Test
@@ -75,28 +77,33 @@ class DocumentIngestServiceHeadingCapTest {
     }
 
     @Test
-    @DisplayName("路径累积超 62（三层中长标题叠加）：从最外层丢，最内层保住")
+    @DisplayName("长文多块（GENERAL）时挂祖先链：每条 heading 仍受 62 字路径上限约束")
     void capsAccumulatedPath() {
-        // 8 + 3 + 26 + 3 + 16 = 56？不够。用更长的三层：20+3+26+3+16 = 68 > 62 → 触发
+        StringBuilder body = new StringBuilder();
+        for (int i = 0; i < 40; i++) {
+            body.append("古籍修复室的开放安排与预约方式说明第").append(i).append("条，需提前一个工作日预约。\n");
+        }
         String md = String.join("\n",
                 "# 关于开展2026年度图书馆古籍文献保护工作实施方案的公告",   // 26 字
                 "## 关于印发古籍文献数字化整理技术规范与操作指南的通知",     // 25 字
                 "### 古籍修复室开放时间调整",                               // 13 字
                 "",
-                "正文内容。");
+                body.toString());
 
-        // 路径 = 26 + 3 + 25 + 3 + 13 = 70 > 62 → 触发路径截断
+        // 三层路径 26 + 3 + 25 + 3 + 13 = 70 > 62 → 必须触发路径截断
         List<DocumentIngestService.Chunk> chunks = DocumentIngestService.split(md);
 
-        assertThat(chunks).hasSize(1);
-        String heading = chunks.get(0).heading();
-        assertThat(heading.length()).isLessThanOrEqualTo(62);
-        assertThat(heading).doesNotContain("关于开展2026年度");     // 最外层被丢
-        assertThat(heading).contains("古籍修复室开放时间调整");      // 最内层保住
+        assertThat(chunks.size()).isGreaterThan(1);
+        for (DocumentIngestService.Chunk c : chunks) {
+            assertThat(c.heading().length()).isLessThanOrEqualTo(62);
+        }
+        // 最内层（实义词）必须保住，被丢的是最外层泛目录词
+        assertThat(chunks.get(0).heading()).contains("古籍修复室开放时间调整");
+        assertThat(chunks.get(0).heading()).doesNotContain("关于开展2026年度");
     }
 
     @Test
-    @DisplayName("正常长度标题零截断：路径原样保留，不加 …")
+    @DisplayName("正常长度标题：ONE 块 heading 就是文档标题，不加 …")
     void normalHeadingsUntouched() {
         String md = String.join("\n",
                 "# 图书馆规则",
@@ -107,7 +114,8 @@ class DocumentIngestServiceHeadingCapTest {
         List<DocumentIngestService.Chunk> chunks = DocumentIngestService.split(md);
 
         assertThat(chunks).hasSize(1);
-        assertThat(chunks.get(0).heading()).isEqualTo("图书馆规则 > 开放时间");
+        assertThat(chunks.get(0).heading()).isEqualTo("图书馆规则");
         assertThat(chunks.get(0).heading()).doesNotStartWith("…");
+        assertThat(chunks.get(0).text()).contains("开放时间");
     }
 }

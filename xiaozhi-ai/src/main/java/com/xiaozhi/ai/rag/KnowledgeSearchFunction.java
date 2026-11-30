@@ -54,21 +54,30 @@ public class KnowledgeSearchFunction implements ToolsGlobalRegistry.GlobalFuncti
 
     public static final String TOOL_NAME = "knowledge_search";
 
-    /** 返回给模型的正文截断：检索块本体已有 1500 字预算约束，这里只是防御性上限 */
-    private static final int MAX_TEXT_CHARS = 600;
-
-    /** 最多列出几条命中：topK=5 已在内核限制，这里防御性再兜一层 */
-    private static final int MAX_HITS_LISTED = 5;
-
+    /**
+     * 工具描述（2026-11-28 随 deep 工具改写）。
+     *
+     * <p>三处关键改动：
+     * <ol>
+     *   <li><b>删掉「换查询词再调一次」</b>：重试统一由 {@code knowledge_search_deep} 承担，
+     *       两个入口干同一件事，模型会选错；护栏对检索类工具的配额也固定为 1 次/轮。</li>
+     *   <li>低分/空结果时<b>明确指向 deep 工具</b>，而不是让模型原地重试。</li>
+     *   <li>「每个问题只调用一次」写进契约，与护栏配额一致（描述与代码同一个真相）。</li>
+     * </ol>
+     */
     private static final String TOOL_DESCRIPTION =
-            "查询校园知识库（静态资料：图书馆规则、办事流程、通知公告、常见问题）。"
-            + "何时调用：问题需要准确资料才能答好时；闲聊、追问上一条回答已答过的内容、"
-            + "用户说'继续'时不要调用。"
+            "查询校园知识库（本校的规则、时间、地点、电话、金额、数量、流程、资格、材料清单）。"
+            + "何时调用：只要问题涉及本校的具体事实——开放/营业/发车时间、楼宇与地点、联系电话、"
+            + "账号与密码、收费与赔偿金额、数量与名额、办理流程与所需材料、规章制度与资格条件——"
+            + "就先查一遍，即使你觉得自己知道也必须查。用户说'我上传的''我的资料''上面那份'时也必须查。"
+            + "不要调用：纯闲聊、常识、创作、讲道理；追问上一条回答里已经查到的内容；用户说'继续'。"
+            + "每个问题只调用一次。"
             + "查询词：自包含，把'那里''第二天'换成'图书馆''2026-11-25'，保留主题词和限定词。"
-            + "读结果：首行给出最高相似度。最高分≥0.60 时优先采信分数高的条目，"
-            + "低分条目忽略即可、不必重查；最高分<0.60 说明这批都不切题，"
-            + "换查询词再调一次（同一问题最多重试一次）；"
-            + "仍查不到就用你自己的知识回答，并说明没查到资料。"
+            + "读结果：首行给出最高相似度，只作参考，不是采信标准。片段真的回答了用户的问题才用，"
+            + "答非所问的（哪怕分数高）一律按没查到处理。"
+            + "没有命中、最高分<0.60、或片段都答不到 → 用 knowledge_search_deep 换一个更具体的查询词补一次，"
+            + "不要重复调用本工具；deep 若被拒，说明本轮已有高分命中，就按已命中的片段回答，答不到就如实说没查到。"
+            + "任何情况下都不许编造具体的时间、数字、金额、地点、人名。"
             + "条目带发布日期时，时效性内容以日期新的为准。"
             + "边界：实时座位数据不归本工具，用 library_seat_overview。";
 
@@ -121,106 +130,20 @@ public class KnowledgeSearchFunction implements ToolsGlobalRegistry.GlobalFuncti
             List<Document> documents = retrievalService.searchRaw(query, userId);
             long elapsedMs = (System.nanoTime() - start) / 1_000_000;
             log.info("knowledge_search 执行: query='{}', userId={}, 命中 {} 条, 耗时 {} ms",
-                    brief(query), userId, documents.size(), elapsedMs);
+                    KnowledgeHitRenderer.brief(query), userId, documents.size(), elapsedMs);
 
             if (documents.isEmpty()) {
-                return "知识库里没有找到与「" + brief(query) + "」相关的资料。"
-                        + "可以换个更具体的查询词再试一次，或按你自己的知识回答。";
+                return "知识库里没有找到与「" + KnowledgeHitRenderer.brief(query) + "」相关的资料。"
+                        + "可以换个更具体的查询词交给 knowledge_search_deep。"
+                        + "若深度检索也没有：直接告诉用户知识库里没有这条，可以给方向性建议（比如该问哪个部门），"
+                        + "但不许编造具体的时间、数字、金额、地点、人名。";
             }
-            return renderHits(documents);
+            return KnowledgeHitRenderer.renderHits(documents);
         } catch (Exception e) {
             log.warn("knowledge_search 执行失败，本轮按未查到处理: {}", e.getMessage());
-            return "知识库检索暂时不可用，请按你自己的知识回答并说明资料暂缺。";
+            return "知识库检索暂时不可用。告诉用户资料暂时查不到，稍后再试；"
+                    + "不要凭记忆编造具体的时间、数字、金额、地点、人名。";
         }
-    }
-
-    /**
-     * 渲染命中列表：首行条数 + 最高分，每条 = 编号 + 分数/发布日期 + 标题/章节 + 截断正文。
-     * 纯中文文本（模型组织语言比 JSON 稳）。
-     *
-     * <p>最高分只取<b>实际列出的前 {@link #MAX_HITS_LISTED} 条</b>：用未展示条目里的高分当判据，
-     * 会出现"首行最高 0.90、列表里最高 0.62"的自相矛盾。
-     */
-    String renderHits(List<Document> documents) {
-        int shown = Math.min(MAX_HITS_LISTED, documents.size());
-        Double topScore = null;
-        for (int i = 0; i < shown; i++) {
-            Double s = documents.get(i).getScore();
-            if (s != null && (topScore == null || s > topScore)) {
-                topScore = s;
-            }
-        }
-        StringBuilder sb = new StringBuilder();
-        sb.append("知识库命中 ").append(shown).append(" 条");
-        if (topScore != null) {
-            sb.append("（最高相似度 ").append(String.format("%.2f", topScore)).append("）");
-        }
-        sb.append("：");
-        for (int i = 0; i < shown; i++) {
-            Document d = documents.get(i);
-            String date = metaOf(d, "publish_date");
-            sb.append("\n\n[").append(i + 1).append("] ");
-            Double score = d.getScore();
-            if (score != null) {
-                sb.append("(相似度 ").append(String.format("%.2f", score));
-                if (!date.isEmpty()) {
-                    sb.append("，发布 ").append(date);
-                }
-                sb.append(") ");
-            } else if (!date.isEmpty()) {
-                sb.append("(发布 ").append(date).append(") ");
-            }
-            String title = metaOf(d, "title");
-            String heading = metaOf(d, "heading");
-            if (!title.isEmpty()) {
-                sb.append("《").append(title).append("》");
-            }
-            if (!heading.isEmpty()) {
-                sb.append(" ").append(heading);
-            }
-            sb.append("\n");
-            String text = stripHeadingPrefix(safeText(d), heading);
-            sb.append(text.length() > MAX_TEXT_CHARS ? text.substring(0, MAX_TEXT_CHARS) + "…" : text);
-        }
-        return sb.toString();
-    }
-
-    /**
-     * 去掉正文开头的章节路径：入库时每块正文都是 {@code heading + "\n" + 正文}
-     * （见 DocumentIngestService#flush），渲染层又把 heading 写进了标题行，不去掉就重复一遍。
-     *
-     * <p>只吃紧跟 heading 的那个换行：正文若以同一串字开头但不是独立一行
-     * （如 heading="开馆时间"、正文="开馆时间为…"），原样保留，不能误删正文。
-     */
-    private static String stripHeadingPrefix(String text, String heading) {
-        if (heading.isEmpty() || text.isEmpty() || !text.startsWith(heading)) {
-            return text;
-        }
-        String rest = text.substring(heading.length());
-        return rest.startsWith("\n") ? rest.substring(1).strip() : text;
-    }
-
-    private static String metaOf(Document document, String key) {
-        try {
-            Object value = document.getMetadata().get(key);
-            return value == null ? "" : String.valueOf(value).trim();
-        } catch (Exception e) {
-            return "";
-        }
-    }
-
-    /** Document 文本的安全读取（与 RetrievalService 同口径，独立拷贝避免跨包可见性问题） */
-    private static String safeText(Document document) {
-        try {
-            String text = document.getText();
-            return text == null ? "" : text.strip();
-        } catch (Exception e) {
-            return "";
-        }
-    }
-
-    private static String brief(String text) {
-        return text.length() > 40 ? text.substring(0, 40) + "…" : text;
     }
 
     @Override

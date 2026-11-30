@@ -8,85 +8,81 @@ import java.util.List;
 import static org.assertj.core.api.Assertions.assertThat;
 
 /**
- * 钉住切块规则：**标题优先、600 兜底、800 硬切、80 重叠（仅硬切时）**。
+ * 钉住 <b>split 的对外契约</b>：委托 {@link KnowledgeChunker}，标题不作切点、token 预算决定切点、零重叠。
  *
- * <p>为什么值得测：这套规则是整个 RAG 检索质量的地基。
- * 改一个常量（600 → 400）会让所有已入库的块失效，而这一层以前一个测试都没有。
- *
- * <p>三个数字的准确含义（最容易误解的地方）：
+ * <p><b>2026-11-30 M1 重写</b>。此前这里钉的是旧切法的三个数字（600 目标 / 800 硬切 / 80 重叠）
+ * 和"标题即切点"，切块器接入后这些断言全部不再成立 —— 不是回归，是契约换了：
  * <ul>
- *   <li>{@code 600} = <b>目标</b>，不是硬上限。加下一行会超过它就切。</li>
- *   <li>{@code 800} = <b>单段硬上限</b>。普通块根本到不了这个分支。</li>
- *   <li>{@code 80}  = <b>重叠</b>，只在单段超 800 被硬切时才出现；
- *       普通块 {@code for} 循环只跑一次就 break，<b>零重叠</b>。</li>
+ *   <li>标题只用来挂祖先链，<b>不再产生切点</b>（RAGFlow hierarchical_merge 口径）；</li>
+ *   <li>切点由 token 预算决定：512 目标 / 683 硬上限，中文约 1.5 字/token，
+ *       所以单块正文上限约 1024 汉字，而不是旧的 800；</li>
+ *   <li>重叠默认 <b>0</b>（对齐 RAGFlow），旧的 80 字重叠只在 {@code splitLegacy} 里还有。</li>
  * </ul>
+ *
+ * <p>切块器自身的语义规则（LAW 不劈条、TABLE 重抄表头、QA 一问一答……）由
+ * {@code KnowledgeChunkerTest} 的 26 例覆盖，这里只测"生产入口有没有正确接上"。
  */
 class DocumentIngestServiceSplitTest {
 
+    /**
+     * 单块 token 上限：683（=512×4/3）+ 标题路径余量。
+     *
+     * <p><b>不能按字数断言</b>：中文 1.5 字/token、数字与英文 4 字符/token，
+     * 同样 683 token，纯中文约 1024 字，带编号的文本能到 1200 字以上。
+     */
+    private static final int TOKEN_HARD_CAP = 760;
+
     @Test
-    @DisplayName("按 markdown 标题切块，每个块带完整标题路径前缀")
-    void splitsByHeading() {
+    @DisplayName("委托切块器：短文整篇一块，并带回切法类型 docType")
+    void delegatesToChunkerAndCarriesDocType() {
         String md = String.join("\n",
                 "# 图书馆使用规则",
                 "",
                 "## 开放时间",
-                "",
                 "- 周一至周五：8:00 - 22:00",
-                "- 周六：9:00 - 17:00",
                 "",
                 "## 借阅规则",
-                "",
                 "- 本科生一次最多借 10 册");
 
         List<DocumentIngestService.Chunk> chunks = DocumentIngestService.split(md);
 
-        assertThat(chunks).hasSize(2);
-        assertThat(chunks.get(0).heading()).isEqualTo("图书馆使用规则 > 开放时间");
-        assertThat(chunks.get(0).text()).startsWith("图书馆使用规则 > 开放时间");
-        assertThat(chunks.get(0).text()).contains("周一至周五");
-        assertThat(chunks.get(1).heading()).isEqualTo("图书馆使用规则 > 借阅规则");
-        assertThat(chunks.get(1).text()).contains("本科生");
+        assertThat(chunks).hasSize(1);
+        assertThat(chunks.get(0).docType()).isEqualTo("ONE");
+        assertThat(chunks.get(0).heading()).contains("图书馆使用规则");
     }
 
     @Test
-    @DisplayName("标题文字本身不进正文（只作为 heading 前缀拼一次）")
+    @DisplayName("标题不作切点：两个小节合成一块，两段正文都在")
+    void headingIsNotASplitPoint() {
+        String md = String.join("\n",
+                "# 图书馆使用规则",
+                "",
+                "## 开放时间",
+                "- 周一至周五：8:00 - 22:00",
+                "",
+                "## 借阅规则",
+                "- 本科生一次最多借 10 册");
+
+        List<DocumentIngestService.Chunk> chunks = DocumentIngestService.split(md);
+
+        assertThat(chunks).hasSize(1);
+        assertThat(chunks.get(0).text()).contains("周一至周五").contains("本科生");
+    }
+
+    @Test
+    @DisplayName("标题文字只作 heading 前缀拼一次，不在正文里重复")
     void headingTextNotDuplicatedInBody() {
         String md = String.join("\n", "## 开放时间", "周一至周五 8:00-22:00");
 
         List<DocumentIngestService.Chunk> chunks = DocumentIngestService.split(md);
 
         assertThat(chunks).hasSize(1);
-        String text = chunks.get(0).text();
-        // "开放时间" 只应在开头的 heading 前缀里出现一次
-        assertThat(text.split("开放时间", -1)).hasSize(2);
+        assertThat(chunks.get(0).text().split("开放时间", -1)).hasSize(2);
     }
 
     @Test
-    @DisplayName("多级标题：同级替换、上级保留")
-    void multiLevelHeadingStack() {
-        String md = String.join("\n",
-                "# 图书馆规则",
-                "## 开放时间",
-                "### 寒暑假",
-                "寒暑假 9:00-16:00",
-                "### 节假日",
-                "节假日闭馆",
-                "## 借阅规则",
-                "本科生 10 册");
-
-        List<DocumentIngestService.Chunk> chunks = DocumentIngestService.split(md);
-
-        assertThat(chunks).extracting(DocumentIngestService.Chunk::heading)
-                .containsExactly(
-                        "图书馆规则 > 开放时间 > 寒暑假",
-                        "图书馆规则 > 开放时间 > 节假日",
-                        "图书馆规则 > 借阅规则");
-    }
-
-    @Test
-    @DisplayName("超过 600 字才切，正常长段落不会被拆")
+    @DisplayName("短文聚合：约 600 字（≈400 token）不切，仍是一块")
     void aggregatesUntilTarget() {
-        // 20 行 × 30 字 ≈ 600 字，应该只切 1 刀
         StringBuilder sb = new StringBuilder();
         for (int i = 0; i < 20; i++) {
             sb.append("这是一行大约三十个字的内容用来测试聚合行为编号").append(i).append("\n");
@@ -94,13 +90,12 @@ class DocumentIngestServiceSplitTest {
 
         List<DocumentIngestService.Chunk> chunks = DocumentIngestService.split(sb.toString());
 
-        // 没有标题、总量刚过 600 → 切 1 块（不是 20 块）
         assertThat(chunks).hasSize(1);
         assertThat(chunks.get(0).text().length()).isGreaterThan(500);
     }
 
     @Test
-    @DisplayName("长文档无标题时会切成多块，每块 ≤ 600 左右")
+    @DisplayName("长文档无标题：切多块，每块不超过 token 硬上限折算的字数")
     void splitsLongDocumentWithoutHeadings() {
         StringBuilder sb = new StringBuilder();
         for (int i = 0; i < 100; i++) {
@@ -110,31 +105,33 @@ class DocumentIngestServiceSplitTest {
         List<DocumentIngestService.Chunk> chunks = DocumentIngestService.split(sb.toString());
 
         assertThat(chunks.size()).isGreaterThan(1);
-        // 除了最后一块，前面每块不应该远超 600（硬上限 800 才是真上限）
         for (DocumentIngestService.Chunk c : chunks) {
-            assertThat(c.text().length()).isLessThanOrEqualTo(800);
+            assertThat(KnowledgeChunker.numTokens(c.text())).isLessThanOrEqualTo(TOKEN_HARD_CAP);
         }
     }
 
     @Test
-    @DisplayName("单段超 800 硬切，且相邻两片有重叠")
-    void hardCutsOverlongParagraphWithOverlap() {
-        // 一整段 2000 字、无换行 → 必须硬切
-        String longPara = "字".repeat(2000);
+    @DisplayName("超长单段按 token 硬切，且相邻块零重叠（旧切法的 80 字重叠已废）")
+    void hardCutsOverlongParagraphWithoutOverlap() {
+        // 用带编号的内容而不是同一个字重复：全同字符时"有没有重叠"根本测不出来
+        StringBuilder sb = new StringBuilder();
+        for (int i = 0; i < 300; i++) {
+            sb.append("片段").append(i).append("的正文内容");
+        }
+        String longPara = sb.toString();
 
         List<DocumentIngestService.Chunk> chunks = DocumentIngestService.split(longPara);
 
         assertThat(chunks.size()).isGreaterThan(1);
         for (DocumentIngestService.Chunk c : chunks) {
-            assertThat(c.text().length()).isLessThanOrEqualTo(800);
+            assertThat(KnowledgeChunker.numTokens(c.text())).isLessThanOrEqualTo(TOKEN_HARD_CAP);
         }
-        // 硬切才有重叠：后一片的前 80 字应与前一片末尾相同
-        if (chunks.size() >= 2) {
-            String first = chunks.get(0).text();
-            String second = chunks.get(1).text();
-            String tailOfFirst = first.substring(Math.max(0, first.length() - 80));
-            assertThat(second.substring(0, 80)).isEqualTo(tailOfFirst);
-        }
+        String first = chunks.get(0).text();
+        String second = chunks.get(1).text();
+        String tailOfFirst = first.substring(Math.max(0, first.length() - 80));
+        assertThat(second).doesNotStartWith(tailOfFirst);
+        // 零重叠也意味着零重复：第二块开头不应是第一块里出现过的内容
+        assertThat(first).doesNotContain(second.substring(0, 20));
     }
 
     @Test
@@ -151,7 +148,7 @@ class DocumentIngestServiceSplitTest {
     }
 
     @Test
-    @DisplayName("文末不足 600 的残留也会落成一块")
+    @DisplayName("文末残留也会落成一块")
     void flushesTailContent() {
         String md = String.join("\n", "## 小节", "一句话");
 
@@ -159,6 +156,46 @@ class DocumentIngestServiceSplitTest {
 
         assertThat(chunks).hasSize(1);
         assertThat(chunks.get(0).text()).contains("一句话");
+    }
+
+    @Test
+    @DisplayName("无正文 H1 时用文件名兜底做标题（上传件常见）")
+    void usesFallbackTitleWhenNoHeading() {
+        List<DocumentIngestService.Chunk> chunks =
+                DocumentIngestService.split("周一到周五全天开放，周末闭馆。", "值班安排");
+
+        assertThat(chunks).hasSize(1);
+        assertThat(chunks.get(0).heading()).contains("值班安排");
+    }
+
+    // ============================================================ normalize（第四处修复）
+
+    @Test
+    @DisplayName("normalize 只压空格、保留制表符：Excel 粘贴表的结构信号不能丢")
+    void normalizeKeepsTabs() {
+        String raw = "部门\t周一\t周二\r\n图书馆\t8:00\t9:00";
+
+        String out = DocumentIngestService.normalize(raw);
+
+        assertThat(out).contains("\t");
+        assertThat(out.split("\t", -1)).hasSize(5);
+        assertThat(out).doesNotContain("\r");
+    }
+
+    @Test
+    @DisplayName("制表符表格经 normalize + split 仍判为 TABLE，不被压成普通段落")
+    void tabSeparatedTableStaysTable() {
+        StringBuilder sb = new StringBuilder("值班表\n");
+        for (int i = 0; i < 10; i++) {
+            sb.append("部门").append(i).append("\t周一\t周二\t周三\n");
+        }
+
+        String normalized = DocumentIngestService.normalize(sb.toString());
+        List<DocumentIngestService.Chunk> chunks = DocumentIngestService.split(normalized);
+
+        assertThat(chunks).isNotEmpty();
+        assertThat(chunks.get(0).docType()).isEqualTo("TABLE");
+        assertThat(chunks.get(0).text()).contains("\t");
     }
 
     // ============================================================ 头部解析

@@ -48,13 +48,25 @@ import java.util.regex.Pattern;
 @Component
 public class DocumentIngestService {
 
-    /** 切块目标长度（中文按字符算）：攒到"再加一行就超"才切，所以普通块略小于此值。 */
+    /**
+     * 单文档规模闸（2026-11-30 M1）。
+     *
+     * <p>上传只卡 20MB 字节，不卡字数：20MB 纯文本约 700 万汉字、约 1 万块，
+     * 按 {@link #EMBED_BATCH_SIZE} 每批 10 条要调上千次 embedding，一次上传就能打爆额度。
+     * 超限直接拒绝并提示拆分，<b>不静默截断</b>（截断会让用户以为整篇都入库了）。
+     */
+    private static final int MAX_DOC_CHARS = 100_000;
+
+    /** 单文档最大块数，与 {@link #MAX_DOC_CHARS} 任一超出即拒绝。 */
+    private static final int MAX_CHUNKS_PER_DOC = 200;
+
+    /** 切块目标长度（<b>旧切法</b>，仅 {@link #splitLegacy} 使用）。 */
     private static final int CHUNK_TARGET = 600;
 
-    /** 单块硬上限：只在单个超长段落（无法按行安全切）时才按字符位置硬切。 */
+    /** 单块硬上限（<b>旧切法</b>，仅 {@link #splitLegacy} 使用）。 */
     private static final int CHUNK_HARD_MAX = 800;
 
-    /** 硬切时的重叠长度：只在硬切时生效，按行聚合切块没有重叠。 */
+    /** 硬切重叠长度（<b>旧切法</b>；新切法对齐 RAGFlow 默认 0）。 */
     private static final int OVERLAP = 80;
 
     /**
@@ -141,8 +153,16 @@ public class DocumentIngestService {
 
     // ---------------------------------------------------------------- 记录类型
 
-    /** 切块结果（块正文 + 标题路径）。 */
-    public record Chunk(String text, String heading) {
+    /**
+     * 切块结果（块正文 + 标题路径 + 切法类型）。
+     *
+     * <p>{@code docType} 由 {@link KnowledgeChunker} 判定（ONE/QA/LAW/TABLE/GENERAL），
+     * 写进 Qdrant payload 供检索侧按类型加权或过滤。两参构造保留给旧调用方，类型为空串。
+     */
+    public record Chunk(String text, String heading, String docType) {
+        public Chunk(String text, String heading) {
+            this(text, heading, "");
+        }
     }
 
     /** 从 Markdown 头部解析出的元信息（没有对应行就为空串）。 */
@@ -259,10 +279,16 @@ public class DocumentIngestService {
             log.info("   [trace] 原文前 300 字: {}", preview(text, 300));
         }
 
-        // ② 切块
-        List<Chunk> chunks = split(text);
+        // ② 切块（委托 KnowledgeChunker：五种切法自动路由，标题不作切点）
+        List<Chunk> chunks = split(text, stripExtension(fileName));
         if (chunks.isEmpty()) {
             throw new IllegalStateException("切块结果为空");
+        }
+        // ②' 规模闸：20MB 纯文本可达数百万字、上万块，按每批 10 条要调上千次 embedding。
+        //     必须在删旧向量（第 ⑤ 步）之前拒绝，否则被拒的文档反而把线上已有向量清空了。
+        if (text.length() > MAX_DOC_CHARS || chunks.size() > MAX_CHUNKS_PER_DOC) {
+            throw new IllegalStateException("文档过大：" + text.length() + " 字 / " + chunks.size()
+                    + " 块，上限 " + MAX_DOC_CHARS + " 字 / " + MAX_CHUNKS_PER_DOC + " 块，请拆分后重新上传");
         }
         int totalChars = chunks.stream().mapToInt(c -> c.text().length()).sum();
         log.info("② 切块: {} 字 → {} 块（平均 {} 字/块）",
@@ -289,14 +315,10 @@ public class DocumentIngestService {
         // ④ 原文位置：由编排层落盘并传进来（RAG 层不碰业务文件存储，避免两处都写造成重复文件）
         String storedPath = opts.storedPath() == null ? "" : opts.storedPath();
 
-        // ⑤ 幂等：同一份文档重新入库，先清掉旧向量
+        // ⑤ 幂等占位：真正的"删旧向量"挪到第 ⑦ 步写入前一刻（见下），
+        //    这里只留 docId 文本。原因：解析失败、切块为空、规模闸拒绝都发生在此之前，
+        //    提前删会让一次被拒的重传把线上已有的好向量清空。
         String docIdText = String.valueOf(docId);
-        try {
-            ragService.vectorStore().delete(new FilterExpressionBuilder().eq("doc_id", docIdText).build());
-            log.debug("已清理同 docId 的旧向量: {}", docIdText);
-        } catch (Exception e) {
-            log.debug("清理旧向量跳过（集合可能尚不存在）: {}", brief(e));
-        }
 
         // ⑥ 组装 Document（正文 + payload）
         List<Document> documents = new ArrayList<>(chunks.size());
@@ -319,10 +341,22 @@ public class DocumentIngestService {
             metadata.put("user_id", ownerId);
             metadata.put("chunk_index", i);
             metadata.put("file_path", storedPath);
+            // 切法类型（ONE/QA/LAW/TABLE/GENERAL）：供检索侧按类型加权、注入侧按类型决定截断策略
+            metadata.put("doc_type", chunk.docType());
             documents.add(new Document(UUID.randomUUID().toString(), chunk.text(), metadata));
         }
 
         // ⑦ 分批写入（阿里云 embedding 单次最多 10 条）
+        // 幂等：写入前一刻才清同 docId 的旧向量。放在这里而不是解析后，是为了让
+        // "解析失败 / 切块为空 / 超规模闸"这几种拒绝完全不碰线上已有数据。
+        // ⚠️ 仍非事务：若 embedding 在第 2 批之后失败，旧向量已删、新向量只写了一半，
+        //    此时磁盘原文仍在（编排层失败补偿不再删原文），重传即可恢复。
+        try {
+            ragService.vectorStore().delete(new FilterExpressionBuilder().eq("doc_id", docIdText).build());
+            log.debug("已清理同 docId 的旧向量: {}", docIdText);
+        } catch (Exception e) {
+            log.debug("清理旧向量跳过（集合可能尚不存在）: {}", brief(e));
+        }
         int batchCount = (documents.size() + EMBED_BATCH_SIZE - 1) / EMBED_BATCH_SIZE;
         log.info("③ 向量化: {} 块 → 分 {} 批调 embedding（每批最多 {} 条）", documents.size(), batchCount, EMBED_BATCH_SIZE);
         int batchNo = 0;
@@ -361,13 +395,20 @@ public class DocumentIngestService {
         return normalize(handler.toString());
     }
 
-    /** 统一换行符、压缩多余空白。 */
+    /**
+     * 统一换行符、压缩多余空白。
+     *
+     * <p>⚠️ <b>只压空格，保留制表符</b>（2026-11-30 M1）：用户从 Excel/网页复制来的表格，
+     * 制表符是唯一的结构信号。旧写法 {@code [ \t]+ → " "} 会把整张表压成空格对齐的普通段落，
+     * 后面 {@link KnowledgeChunker} 再也认不出它是表格。
+     * 实测：值班表样本 40 个制表符经 Tika 抽取后仍是 40 个，旧 normalize 之后变 0 个。
+     */
     static String normalize(String text) {
         if (text == null) {
             return "";
         }
         String s = text.replace("\r\n", "\n").replace('\r', '\n').replace('\u00a0', ' ');
-        s = s.replaceAll("[ \\t]+", " ");
+        s = s.replaceAll(" {2,}", " ");
         s = s.replaceAll("\n{3,}", "\n\n");
         return s.trim();
     }
@@ -375,17 +416,40 @@ public class DocumentIngestService {
     // ---------------------------------------------------------------- 切块
 
     /**
-     * 切块：按标题层级优先，其次按行聚合。
+     * 切块：<b>委托 {@link KnowledgeChunker}</b>（2026-11-30 M1 起）。
      *
-     * <p>两个判断信号（<b>不判断"段落结尾"</b>）：
-     * <ol>
-     *   <li>遇到 markdown 标题行（{@code #} 开头）→ 先切一刀，再更新章节路径</li>
-     *   <li>加下一行会超过 {@link #CHUNK_TARGET} → 先切一刀</li>
-     * </ol>
-     * 所以切点只落在<b>行边界</b>上；这里不产生重叠（行边界不会切断句子）。
-     * 重叠只在 {@link #flush} 里的超长段落硬切时才产生。
+     * <p>旧实现（标题即切点 + 600 目标 / 800 硬切 / 80 重叠）保留在下方
+     * {@link #splitLegacy(String)}，仅供回退对照，<b>主链路不再调用</b>。
+     *
+     * <p>新契约要点：标题<b>不作切点</b>，只用来挂祖先链；切点由 token 预算决定
+     * （512 目标 / 683 硬上限 / 重叠 0）；五种切法按文档形态自动路由。
      */
     static List<Chunk> split(String text) {
+        return split(text, "");
+    }
+
+    /** 带兜底标题的切块（文件名去扩展名后传入，正文没有 H1 时用它）。 */
+    static List<Chunk> split(String text, String fallbackTitle) {
+        KnowledgeChunker.Plan plan = KnowledgeChunker.plan(text, fallbackTitle);
+        List<Chunk> out = new ArrayList<>(plan.chunks().size());
+        for (KnowledgeChunker.Chunk c : plan.chunks()) {
+            out.add(new Chunk(c.text(), c.heading(), c.docType().name()));
+        }
+        if (traceEnabled) {
+            log.info("   [trace] 切块器判定类型={}，标题={}，共 {} 块",
+                    plan.docType(), plan.title(), out.size());
+        }
+        return out;
+    }
+
+    /**
+     * 旧切法（标题优先、600 兜底、800 硬切、80 重叠）。
+     *
+     * @deprecated 2026-11-30 起主链路改用 {@link KnowledgeChunker}；保留一版供回退对照，
+     *             M1 线上验收通过后删除。
+     */
+    @Deprecated
+    static List<Chunk> splitLegacy(String text) {
         List<Chunk> out = new ArrayList<>();
         StringBuilder buffer = new StringBuilder();
         List<String> headingStack = new ArrayList<>();

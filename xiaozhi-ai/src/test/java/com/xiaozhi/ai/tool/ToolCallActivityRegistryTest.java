@@ -63,4 +63,21 @@ class ToolCallActivityRegistryTest {
         assertThat(ToolCallActivityRegistry.keyOf(toolContext)).isEqualTo(ToolCallActivityRegistry.key("device-a", 7L));
         assertThat(ToolCallActivityRegistry.keyOf(Map.of(ToolSession.CONTEXT_TURN_ID, 7L))).isNull();
     }
+
+    /**
+     * 网页链路回归：ownerId 是 "web:1"、轮次号必须是 Long（毫秒）才能取到键。
+     * 历史上 TextChatService 传的是 Instant，keyOf 恒返回 null，护栏与执行期登记一起失效。
+     */
+    @Test
+    void webOwnerWithEpochMillisIsAcceptedButInstantIsNot() {
+        Map<String, Object> fixed = Map.of(
+                ToolSession.CONTEXT_OWNER_ID, "web:1",
+                ToolSession.CONTEXT_TURN_ID, 1_700_000_000_000L);
+        assertThat(ToolCallActivityRegistry.keyOf(fixed)).isEqualTo("web:1#1700000000000");
+
+        Map<String, Object> legacy = Map.of(
+                ToolSession.CONTEXT_OWNER_ID, "web:1",
+                ToolSession.CONTEXT_TURN_ID, java.time.Instant.ofEpochMilli(1_700_000_000_000L));
+        assertThat(ToolCallActivityRegistry.keyOf(legacy)).as("Instant 不是 Long，取不到键").isNull();
+    }
 }

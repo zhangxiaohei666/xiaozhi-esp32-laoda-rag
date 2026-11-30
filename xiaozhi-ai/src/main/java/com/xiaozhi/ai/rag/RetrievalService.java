@@ -65,13 +65,33 @@ public class RetrievalService {
     private static final int MAX_FETCH_K = 50;
 
     /**
-     * 参考资料的字数上限。
+     * 参考资料的字数上限（A6，2026-11-30 由 1500 抬到 3000）。
      *
-     * <p>为什么需要：topK=5 且 maxPerDoc=2 时最多能塞 10 块，
-     * 实测当前 82 块中最长 10 块合计 6,044 字 —— 语音按 4 字/秒念完要 25 分钟。
-     * 语音助手一轮回答通常 10~30 秒，参考资料给 1,500 字（约 6 分钟）已经远超需要。
+     * <p>为什么抬：切块器接入后块变长（69 篇 153 块，中位 535、65 块 &gt;600 字），
+     * 1500 字只装得下 1~2 条。<b>标定基准是"能装 5 条"而不是"恢复旧水平"</b>：
+     * 线上旧切法中位 508（不是第一版切块器的 388），estimated≈590，1500 也只能装 2 条；
+     * 按"旧能装 3 条"去抬到 2200 会误以为修好了。
+     *
+     * <p>配套：超预算不再整条丢弃，改为按 {@link #LOW_SCORE_TEXT_CHARS} 截断保留；
+     * 高分块（≥{@link #KEEP_FULL_SCORE}）优先给完整正文。
      */
-    private static final int MAX_CONTEXT_CHARS = 1500;
+    private static final int MAX_CONTEXT_CHARS = 3000;
+
+    /**
+     * 单块正文封顶：校历整篇 1 块 1286 字，留一点余量。
+     *
+     * <p><b>不再按名次给不同上限</b>（2026-11-30 第二次评测更正）：先按"前 2 条完整、其余 600"
+     * 实现，B1 仍差 1 例 —— 因为 {@code 5-图书馆使用规则} 整篇合成 1 块 692 字，
+     * 排在第 3、4 位时被 600 截掉尾巴，而"5 楼古籍与特藏""遗失物品到 1 楼总服务台登记"
+     * 正好在最后几行。旧切法把这篇切成多块，那部分能单独命中，所以旧版反而答对。
+     *
+     * <p>现在<b>每条都给到 {@value #FULL_TEXT_CAP} 字</b>，由 {@link #MAX_CONTEXT_CHARS}
+     * 总预算统一兜底：装不下就截断保留，不整条丢弃。这样任何一条都不会比改造前更短。
+     */
+    private static final int FULL_TEXT_CAP = 1300;
+
+    /** 剩余预算低于此值就不再新起一条（避免注入一堆只有标题的残条）。 */
+    private static final int MIN_KEEP_CHARS = 80;
 
     /** URL：http(s):// 或 ftp:// 开头，到空白为止 */
     private static final java.util.regex.Pattern URL_PATTERN =
@@ -159,6 +179,20 @@ public class RetrievalService {
     /** 重排模型名：进缓存键指纹，换模型旧缓存自动失效 */
     private final String rerankModel;
 
+    // ── 深度检索（knowledge_search_deep）参数：与上面 rerank.* 是两套，互不影响 ──
+
+    /** 深度检索召回条数（宽召回），受 MAX_FETCH_K 封顶 */
+    private final int deepRecallK;
+
+    /** 深度检索召回门（0.35）：只决定"有没有候选可重排"，<b>不是拒答线</b> */
+    private final double deepRecallThreshold;
+
+    /** 深度检索注入条数 */
+    private final int deepTopK;
+
+    /** 深度检索是否必过重排：独立于全局 rerank.enabled，缺 rerankService 时退化为不重排 */
+    private final boolean deepRerankEnabled;
+
     /**
      * 查询缓存客户端。仓库惯例：普通缓存走 Lettuce {@code StringRedisTemplate}，
      * Redisson 只管锁；bean 由 spring-boot-starter-data-redis 自动装配（RateLimitInterceptor 同款注入）。
@@ -196,10 +230,17 @@ public class RetrievalService {
         this.rerankRecallThreshold = rerank.getRecallThreshold();
         this.rerankTopK = rerank.getTopK();
         this.rerankModel = rerank.getModel();
+        RagProperties.Deep deep = properties.getDeep();
+        this.deepRecallK = Math.min(Math.max(1, deep.getRecallK()), MAX_FETCH_K);
+        this.deepRecallThreshold = deep.getRecallThreshold();
+        this.deepTopK = Math.max(1, deep.getTopK());
+        this.deepRerankEnabled = rerankService != null && deep.isRerankEnabled();
         log.info("RAG 检索配置: topK={}, 相似度阈值={}, 每篇最多 {} 条, 查询缓存 {}, rerank={}（模型 {}，召回 {}@{}，取 top{}）",
                 topK, threshold, maxPerDoc,
                 stringRedisTemplate == null ? "未装配" : CACHE_TTL.toString(),
                 rerankEnabled ? "开" : "关", rerankModel, rerankRecallK, rerankRecallThreshold, rerankTopK);
+        log.info("RAG 深度检索配置: 召回 {}@{}，取 top{}，重排 {}",
+                deepRecallK, deepRecallThreshold, deepTopK, deepRerankEnabled ? "必过" : "关");
     }
 
     public int getTopK() {
@@ -241,8 +282,9 @@ public class RetrievalService {
         if (!ragService.isEnabled()) {
             return List.of();
         }
-        // 缓存与 doSearch 的组合逻辑与 search 一致，这里抽公共路径避免两份拷贝漂移
-        String cacheKey = cacheKey(query, userId);
+        // 同义词扩展只在注入链路（retrievalQuery）里做；工具路径原样检索 —— 2026-11-28 决定不做扩展
+        String fingerprint = rerankFingerprint(rerankEnabled, rerankModel, rerankRecallK, rerankRecallThreshold, rerankTopK);
+        String cacheKey = cacheKey(query, userId, topK, threshold, fingerprint);
         if (cacheKey != null) {
             try {
                 String cached = stringRedisTemplate.opsForValue().get(cacheKey);
@@ -267,10 +309,65 @@ public class RetrievalService {
         return documents;
     }
 
+    /**
+     * 深度检索入口（{@code knowledge_search_deep} 专用）：宽召回 + 必精排。
+     *
+     * <p><b>与 {@link #searchRaw} 的三处不同</b>：
+     * <ol>
+     *   <li><b>不走 0.50 拒答门</b>：deep 的触发条件就是"常规检索没找到"，
+     *       而常规返空最常见的原因正是"没有候选 ≥0.50"；再过同一道门 = 永远返回空，
+     *       工具形同废设。这里只保留 {@code deep.recall-threshold=0.35} 的召回门。</li>
+     *   <li><b>必过重排</b>：调 {@link RagRerankService#rerankRequired}，不受全局
+     *       {@code xiaozhi.rag.rerank.enabled} 约束（deep 的存在意义就是精排）。</li>
+     *   <li><b>自己的缓存键</b>：topK/阈值/指纹都按 {@code deep.*} 生成，
+     *       与常规检索的缓存互不回放。</li>
+     * </ol>
+     *
+     * <p>降级：重排失败（返回 null）时按 deep 召回门过滤后的原序取 top-k ——
+     * 语义是"今天没上重排"，不额外收紧到 0.50（那会把 deep 打回常规检索，等于没生效）。
+     *
+     * <p>红线同本类：任何异常不外抛，失败按"没查到"返回空列表。
+     *
+     * @param query  主 LLM 生成的检索词（应比常规检索更具体）
+     * @param userId 当前会话归属人；null 时只查共享资料（fail-closed）
+     */
+    public List<Document> searchDeep(String query, Integer userId) {
+        if (query == null || query.isBlank() || !ragService.isEnabled()) {
+            return List.of();
+        }
+        String fingerprint = "deep|" + rerankFingerprint(deepRerankEnabled, rerankModel,
+                deepRecallK, deepRecallThreshold, deepTopK);
+        String cacheKey = cacheKey(query, userId, deepTopK, deepRecallThreshold, fingerprint);
+        if (cacheKey != null) {
+            try {
+                String cached = stringRedisTemplate.opsForValue().get(cacheKey);
+                if (cached != null) {
+                    List<Document> hits = fromCacheJson(cached);
+                    if (!hits.isEmpty()) {
+                        log.info("RAG 深度检索缓存命中：{} 条", hits.size());
+                        return hits;
+                    }
+                }
+            } catch (Exception e) {
+                log.warn("RAG 缓存读取失败（深度检索），直查向量库: {}", brief(e));
+            }
+        }
+        long start = System.nanoTime();
+        List<Document> documents = doSearchDeep(query, userId);
+        log.info("RAG 深度检索：'{}' 命中 {} 条，耗时 {} ms", briefQ(query), documents.size(), elapsedMs(start));
+        if (!documents.isEmpty() && cacheKey != null) {
+            try {
+                stringRedisTemplate.opsForValue().set(cacheKey, toCacheJson(documents), CACHE_TTL);
+            } catch (Exception e) {
+                log.warn("RAG 缓存写入失败（深度检索），不影响本轮: {}", brief(e));
+            }
+        }
+        return documents;
+    }
+
     public int getRerankRecallK() {
         return rerankRecallK;
     }
-
     public double getRerankRecallThreshold() {
         return rerankRecallThreshold;
     }
@@ -302,7 +399,8 @@ public class RetrievalService {
             return List.of();
         }
         // 查询缓存：同一检索词 + userId + topK + 阈值，30 分钟内直接回放
-        String cacheKey = cacheKey(question, userId);
+        String fingerprint = rerankFingerprint(rerankEnabled, rerankModel, rerankRecallK, rerankRecallThreshold, rerankTopK);
+        String cacheKey = cacheKey(question, userId, topK, threshold, fingerprint);
         if (cacheKey != null) {
             try {
                 long start = System.nanoTime();
@@ -416,6 +514,46 @@ public class RetrievalService {
     }
 
     /**
+     * 深度检索的实检索路径：宽召回（0.35@20）→ 必重排 → 精排后限额。
+     *
+     * <p><b>为什么没有 0.50 拒答门</b>：见 {@link #searchDeep}。这里也不做"候选无一过 0.50 就返空"，
+     * 否则 deep 会退化成常规检索的复制品。
+     *
+     * <p>降级链：重排返回 null（超时/取不到 key/服务端错误）→ 召回原序取 top-k，
+     * 与"关掉重排"等价，不把 0.35 的垃圾按分数硬筛（deep 本来就是拿低分候选去精排的）。
+     */
+    private List<Document> doSearchDeep(String question, Integer userId) {
+        try {
+            FilterExpressionBuilder b = new FilterExpressionBuilder();
+            Filter.Expression filter = userId == null
+                    ? b.eq("scope", SCOPE_SHARED).build()
+                    : b.or(b.eq("user_id", userId), b.eq("scope", SCOPE_SHARED)).build();
+
+            SearchRequest request = SearchRequest.builder()
+                    .query(question)
+                    .topK(deepRecallK)
+                    .similarityThreshold(deepRecallThreshold)
+                    .filterExpression(filter)
+                    .build();
+            List<Document> candidates = ragService.vectorStore().similaritySearch(request);
+            if (candidates == null || candidates.isEmpty()) {
+                return List.of();
+            }
+            if (deepRerankEnabled) {
+                List<Document> reranked = rerankService.rerankRequired(question, candidates);
+                if (reranked != null) {
+                    return limitPerDocument(reranked, deepTopK, maxPerDoc);
+                }
+                log.warn("深度检索重排失败，按召回原序取 top{}（本次无精排）", deepTopK);
+            }
+            return limitPerDocument(candidates, deepTopK, maxPerDoc);
+        } catch (Exception e) {
+            log.warn("RAG 深度检索失败，本轮按未查到处理: {}", brief(e));
+            return List.of();
+        }
+    }
+
+    /**
      * 按「每篇文档最多 {@code maxPerDoc} 条」收敛，最多返回 {@code limit} 条。
      *
      * <p><b>为什么需要这一步</b>：一篇长文档会切成多个块，向量空间里这些块彼此很近。
@@ -523,6 +661,7 @@ public class RetrievalService {
         StringBuilder sb = new StringBuilder();
         int index = 1;
         int skippedByBudget = 0;
+        int truncatedByBudget = 0;
         for (Document document : documents) {
             String title = metaOf(document, "title", "未命名资料");
             String heading = metaOf(document, "heading", "");
@@ -534,17 +673,31 @@ public class RetrievalService {
             if (text.isEmpty()) {
                 continue;
             }
+            // 块正文自带 heading 前缀（withHeading），标题行会再渲染一次 heading，
+            // 不剥掉就会「念两遍 + 预算双算」。实测每条虚高 15~40 字。
+            String body = stripLeadingHeading(text, heading);
+            // 标题去重：账本 title 形如「通知公告-2026-10-26-关于做好…的通知」，
+            // heading 是正文 H1「关于做好…的通知」，title 以 heading 结尾时不再重复渲染。
+            boolean headingRedundant = !heading.isBlank()
+                    && (title.equals(heading) || title.endsWith(heading));
 
-            // 字数预算：标题行 + 正文 会不会超上限
-            int estimated = title.length() + heading.length() + category.length()
-                    + publishDate.length() + text.length() + 16;
-            if (sb.length() > 0 && sb.length() + estimated > MAX_CONTEXT_CHARS) {
+            // A6：每条都给到 FULL_TEXT_CAP，由总预算统一兜底（装不下截断保留，不整条丢弃）。
+            int want = Math.min(body.length(), FULL_TEXT_CAP);
+            int headerCost = title.length() + (headingRedundant ? 0 : heading.length())
+                    + category.length() + publishDate.length() + 16;
+            int room = MAX_CONTEXT_CHARS - sb.length() - headerCost;
+            if (room < MIN_KEEP_CHARS) {
                 skippedByBudget++;
                 continue;
             }
+            boolean truncated = want > room;
+            String shown = body.substring(0, Math.min(want, room));
+            if (truncated || shown.length() < body.length()) {
+                truncatedByBudget++;
+            }
 
             sb.append('[').append(index++).append("] 《").append(title).append('》');
-            if (!heading.isBlank()) {
+            if (!heading.isBlank() && !headingRedundant) {
                 sb.append(" · ").append(heading);
             }
             if (!category.isBlank()) {
@@ -553,15 +706,34 @@ public class RetrievalService {
             if (!publishDate.isBlank()) {
                 sb.append(" · ").append(publishDate);
             }
-            sb.append('\n').append(text).append('\n');
+            sb.append('\n').append(shown);
+            if (shown.length() < body.length()) {
+                sb.append('…');
+            }
+            sb.append('\n');
             // 注意：这里**不再**拼「（来源：url）」—— 正文里已有「原文链接：」，重复拼会念两遍
             sb.append('\n');
         }
         String context = sb.toString().trim();
-        log.debug("RAG 参考资料：命中 {} 条，采用 {} 条，{} 字符{}",
+        log.debug("RAG 参考资料：命中 {} 条，采用 {} 条，{} 字符{}{}",
                 documents.size(), index - 1, context.length(),
+                truncatedByBudget > 0 ? "，截断 " + truncatedByBudget + " 条" : "",
                 skippedByBudget > 0 ? "，因超 " + MAX_CONTEXT_CHARS + " 字上限跳过 " + skippedByBudget + " 条" : "");
         return context;
+    }
+
+    /**
+     * 剥掉正文开头的标题行（块正文是 {@code heading + "\n" + 正文}）。
+     *
+     * <p>只吃紧跟的<b>一个</b>换行，与 {@code KnowledgeHitRenderer.stripHeadingPrefix} 同口径：
+     * 多剥一个空行会让两条分支的字数统计对不上。heading 为空或正文不以它开头时原样返回。
+     */
+    private static String stripLeadingHeading(String text, String heading) {
+        if (heading == null || heading.isBlank() || !text.startsWith(heading)) {
+            return text;
+        }
+        String rest = text.substring(heading.length());
+        return rest.startsWith("\n") ? rest.substring(1) : rest;
     }
 
     /**
@@ -744,7 +916,12 @@ public class RetrievalService {
         s = INJECTION_BOUNDARY_PATTERN.matcher(s).replaceAll("");
 
         // ⑥ 表格竖线转逗号（保留内容，念出来是停顿）
+        //    2026-11-30 M1：制表符同样转逗号 —— 用户从 Excel/网页粘贴的表格用 \t 分列，
+        //    只转 '|' 的话这类表会在第 ⑧ 步被压成空格串，单元格边界全丢，模型容易串列。
+        //    ⚠️ 只转「两侧都有内容」的制表符：纯空白串里的 \t 若也转成逗号，
+        //    cleanForVoice("   \n\t  ") 会返回一个孤零零的「，」而不是空串。
         s = s.replace('|', '，');
+        s = s.replaceAll("(?<=\\S)\\t+(?=\\S)", "，");
 
         // ⑦ 合并被空格拆散的数字：抓取/OCR 出来的 "202 6"、"1 15 号"、"1 0 月"、"1 8 ： 0 0"
         //    TTS 会把它们念成"二零二 六"、"一 一五 号"，听感很差且容易误解。
@@ -773,15 +950,19 @@ public class RetrievalService {
      * 键跟着变，不会跨上轮串缓存。topK/阈值/rerank 指纹入键：改配置后旧缓存自动失效，
      * 不会拿旧参数的命中充数 —— A/B 切 rerank 开关时尤其关键，串了味评估数据全废。
      *
+     * <p><b>为什么参数化（2026-11-28）</b>：深度检索的 topK/阈值与常规检索不同，
+     * 用实例字段拼键会让两条路径互相回放（deep 命中被常规检索当结果、反之亦然）。
+     * 参数由调用方传入，deep 传 {@code deep.*} 加 {@code deep|} 前缀的指纹，两套键永不重叠。
+     *
      * @return 生成失败或未装配 Redis（单测传 null）时返回 null，调用方按"无缓存"处理
      */
-    private String cacheKey(String question, Integer userId) {
+    private String cacheKey(String question, Integer userId, int topK, double threshold, String fingerprint) {
         if (stringRedisTemplate == null) {
             return null;
         }
         try {
             String raw = question + "|" + (userId == null ? "-" : userId) + "|" + topK + "|" + threshold
-                    + "|" + rerankFingerprint(rerankEnabled, rerankModel, rerankRecallK, rerankRecallThreshold, rerankTopK);
+                    + "|" + fingerprint;
             return CACHE_KEY_PREFIX + HexFormat.of().formatHex(
                     MessageDigest.getInstance("SHA-256").digest(raw.getBytes(StandardCharsets.UTF_8)));
         } catch (Exception e) {

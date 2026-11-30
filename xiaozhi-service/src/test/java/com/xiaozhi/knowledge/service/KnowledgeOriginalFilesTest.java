@@ -148,4 +148,61 @@ class KnowledgeOriginalFilesTest {
         Path absolute = dataDir.resolve("legacy.md");
         assertThat(store.resolve(absolute.toString())).isEqualTo(absolute);
     }
+
+    // ============================================================ 分目录与回退（2026-11-30 M1）
+
+    @Test
+    @DisplayName("按 scope 分目录：private/ 与 shared/，返回的相对路径带子目录")
+    void savesIntoScopeSubDirectory(@TempDir Path dataDir) throws Exception {
+        KnowledgeOriginalFiles store = storeAt(dataDir);
+        byte[] content = "值班表".getBytes(StandardCharsets.UTF_8);
+
+        String priv = store.save("值班表.md", content, 76L, KnowledgeOriginalFiles.SCOPE_PRIVATE);
+        String shared = store.save("校历.md", content, 52L, KnowledgeOriginalFiles.SCOPE_SHARED);
+
+        assertThat(priv).isEqualTo("private/76-值班表.md");
+        assertThat(shared).isEqualTo("shared/52-校历.md");
+        assertThat(store.resolve(priv)).exists();
+        assertThat(store.resolve(shared)).exists();
+    }
+
+    @Test
+    @DisplayName("回退①：账本还是根相对路径，文件已搬进 private/ —— 仍读得到（零迁移）")
+    void resolveFallsBackIntoScopeDir(@TempDir Path dataDir) throws Exception {
+        KnowledgeOriginalFiles store = storeAt(dataDir);
+        String stored = store.save("手册.md", "x".getBytes(StandardCharsets.UTF_8), 77L,
+                KnowledgeOriginalFiles.SCOPE_PRIVATE);
+
+        // 账本里留的是搬迁前的老写法
+        Path found = store.resolve("77-手册.md");
+
+        assertThat(found).exists();
+        assertThat(found).isEqualTo(store.resolve(stored));
+    }
+
+    @Test
+    @DisplayName("回退②：账本写了 shared/，文件其实还在根下 —— 也读得到")
+    void resolveFallsBackToRoot(@TempDir Path dataDir) throws Exception {
+        KnowledgeOriginalFiles store = storeAt(dataDir);
+        String legacy = store.save("规则.md", "x".getBytes(StandardCharsets.UTF_8), 5L);
+
+        Path found = store.resolve("shared/" + legacy);
+
+        assertThat(found).exists();
+        assertThat(found).isEqualTo(store.resolve(legacy));
+    }
+
+    @Test
+    @DisplayName("回归：旧路径回退命中的就是新文件本身时，不能再当旧副本删掉（重入库实测自删）")
+    void fallbackMustNotDeleteTheNewCopy(@TempDir Path dataDir) throws Exception {
+        KnowledgeOriginalFiles store = storeAt(dataDir);
+        // 模拟：文件已在 private/，账本还写着根相对路径
+        String stored = store.save("办法.md", "正文".getBytes(StandardCharsets.UTF_8), 76L,
+                KnowledgeOriginalFiles.SCOPE_PRIVATE);
+        String previousPath = "76-办法.md";
+
+        // 编排层删旧副本前必须比绝对路径；只比字符串会走到 delete(previousPath)，
+        // 而 resolve 回退会命中刚写入的新文件 —— 原文当场消失。
+        assertThat(store.resolve(previousPath)).isEqualTo(store.resolve(stored));
+    }
 }

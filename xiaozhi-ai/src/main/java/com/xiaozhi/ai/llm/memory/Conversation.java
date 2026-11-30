@@ -1,6 +1,7 @@
 package com.xiaozhi.ai.llm.memory;
 
 import com.xiaozhi.ai.llm.TokenEstimator;
+import com.xiaozhi.ai.rag.RagTriggerRule;
 import com.xiaozhi.common.AppVirtualThreads;
 import com.xiaozhi.utils.DateUtils;
 import lombok.Builder;
@@ -236,7 +237,50 @@ public class Conversation extends ConversationIdentifier {
             result.add(new SystemMessage("下面是你与用户最近聊天内容的摘要：\n" + summary));
         }
         result.addAll(messages);
-        return result.stream().map(UserMessageAssembler::assemble).toList();
+        // 2026-11-29：涉本校事实的问题，在本轮末尾补一条强制检索指令。
+        // 位置必须在最后一条 UserMessage 之后 —— 紧邻决策点的指令，模型遵循度最高；
+        // 放进 roleSystemMessage 会破坏「系统提示会话内不变」的约束（见该方法注释）。
+        // 判断在代码里做（RagTriggerRule），不交给模型自裁：实测把判断权交给模型时只有 29.6% 会查。
+        String triggerHint = triggerHintOfLastUserMessage();
+        if (!triggerHint.isEmpty()) {
+            result.add(new SystemMessage(triggerHint));
+        }
+        List<Message> assembled = new ArrayList<>(result.stream().map(UserMessageAssembler::assemble).toList());
+        if (!triggerHint.isEmpty()) {
+            // 双保险：实测只靠末尾 SystemMessage 时，qwen-flash 会"口头答应查"却不发 tool_call
+            // （27 条约 8 条如此）。再在用户消息前加一个短命令 —— user 角色的指令权重高于末尾 system。
+            markLastUserMessage(assembled);
+        }
+        return assembled;
+    }
+
+    /**
+     * 在最后一条用户消息前加「先查知识库」短命令。
+     *
+     * <p>只用方括号标签形式，与 {@code [时间戳][情绪]} 前缀同一风格：模型已被告知
+     * 「这些标签只是给你的信息，不要重复」（见 prompts/role_system_prompt.md 第三节）。
+     */
+    private static void markLastUserMessage(List<Message> assembled) {
+        for (int i = assembled.size() - 1; i >= 0; i--) {
+            if (assembled.get(i) instanceof UserMessage userMessage) {
+                Map<String, Object> meta = userMessage.getMetadata();
+                assembled.set(i, UserMessage.builder()
+                        .text("【先查知识库再答】" + userMessage.getText())
+                        .metadata(meta == null ? new HashMap<>() : new HashMap<>(meta))
+                        .build());
+                return;
+            }
+        }
+    }
+
+    /** 最后一条用户消息的强制检索指令；不涉本校事实、或用户明确说别查时为空串 */
+    private String triggerHintOfLastUserMessage() {
+        for (int i = messages.size() - 1; i >= 0; i--) {
+            if (messages.get(i) instanceof UserMessage userMessage) {
+                return RagTriggerRule.hintFor(userMessage.getText());
+            }
+        }
+        return "";
     }
 
     public synchronized List<Message> messages() {

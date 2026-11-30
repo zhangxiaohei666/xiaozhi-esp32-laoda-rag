@@ -61,6 +61,9 @@ import java.util.Map;
 @Service
 public class KnowledgeIngestAppService {
 
+    /** 私人资料份数上限（只限普通用户的 private 文档；管理员与 shared 不限，拦截点在落盘之前）。 */
+    static final int MAX_PRIVATE_DOCS = 20;
+
     @Resource
     private KnowledgeOriginalFiles originalFiles;
 
@@ -128,6 +131,17 @@ public class KnowledgeIngestAppService {
         // ② 内容指纹（与身份无关，只由内容决定）
         String contentHash = DocumentIngestService.computeContentHash(content);
 
+        // ②' 私人资料配额：只限普通用户，管理员与 shared 不限。
+        //     同一内容重传走"复用已有记录"，不算新增，必须先查一次；否则用户在 20 份时
+        //     连改个归类都传不上去。
+        if (!knowledgeAccessGuard.isAdmin()
+                && KnowledgeDocBO.SCOPE_PRIVATE.equalsIgnoreCase(scope)
+                && knowledgeDocService.findByOwnerAndHash(ownerId, contentHash) == null
+                && knowledgeDocService.countPrivateByOwner(ownerId) >= MAX_PRIVATE_DOCS) {
+            throw new IllegalArgumentException(
+                "私人资料最多 " + MAX_PRIVATE_DOCS + " 份，请先删除不用的资料");
+        }
+
         // ③ 解析文件头部元信息（抓取脚本会把「来源栏目/发布日期/原文链接」写在 md 头部）。
         //    必须在写账本之前解析：否则抓取脚本不传参数时，Qdrant payload 有值、
         //    MySQL 账本却是空，两边对不上。
@@ -136,15 +150,36 @@ public class KnowledgeIngestAppService {
         // ④ 找到或创建账本记录，拿到 docId（磁盘文件名要用它做前缀）
         Long docId = resolveDocId(ownerId, contentHash, fileName, request, scope, header);
 
-        // ⑤ 原文落盘。失败不阻断入库：用户能查能用，只是这篇以后无法重建索引
-        //    （换 embedding 模型、改切块规则时会缺原文）。所以日志必须是 error 级别，
-        //    别让"看起来成功"掩盖了降级。
-        String storedPath = "";
+        // ⑤ 原文落盘（按 scope 分目录：private/ 与 shared/，老文件留在根下由 resolve 回退兼容）。
+        //    2026-11-30 M1 改为**失败即阻断**：原文是换 embedding 模型 / 改切块规则时唯一的
+        //    无损重建源，Qdrant 里的 payload.doc_content 只是分块有损副本。
+        //    静默降级会让用户以为"传成功了"，直到某天要重建才发现重建不出来。
+        //    此时尚未写任何向量（第 ⑥ 步才开始），拒绝不会破坏线上已有数据。
+        KnowledgeDocBO existing = knowledgeDocService.get(docId);
+        String previousPath = existing == null ? "" : existing.getFilePath();
+        String storedPath;
         try {
-            storedPath = originalFiles.save(fileName, content, docId);
+            storedPath = originalFiles.save(fileName, content, docId, scope);
         } catch (Exception e) {
-            log.error("原文落盘失败，该文档将无法重建索引: docId={}, 文件={}, 原因={}",
-                    docId, fileName, e.getMessage());
+            log.error("原文落盘失败，已阻断入库: docId={}, 文件={}, 原因={}", docId, fileName, e.getMessage());
+            knowledgeDocService.markFailed(docId, "原文落盘失败：" + e.getMessage());
+            throw new OperationFailedException("原文保存失败，未入库：" + e.getMessage(), e);
+        }
+        // scope 改了（private ↔ shared）会写到另一个子目录，旧副本必须删掉，
+        // 否则一份私人资料转公共后，private/ 里还留着一份谁也不再管理的残留。
+        //
+        // ⚠️ 必须比**解析后的绝对路径**，不能只比字符串（2026-11-30 重入库实测踩到）：
+        //    账本里旧路径是根相对的 "76-x.md"，新路径是 "private/76-x.md"，字符串不等；
+        //    但若根下那份已经被搬走，resolve 的回退查找会在 private/ 命中**刚写入的新文件**，
+        //    于是"删旧副本"删掉的是新副本本身 —— 4 篇私人资料原文当场消失。
+        if (StringUtils.hasText(previousPath) && !previousPath.equals(storedPath)) {
+            java.nio.file.Path oldAbs = originalFiles.resolve(previousPath);
+            java.nio.file.Path newAbs = originalFiles.resolve(storedPath);
+            if (oldAbs != null && !oldAbs.equals(newAbs)) {
+                originalFiles.delete(previousPath);
+            } else {
+                log.info("旧路径 {} 与新路径 {} 指向同一文件，跳过删除", previousPath, storedPath);
+            }
         }
 
         // ⑥ 解析 → 切块 → 向量化 → 写 Qdrant
@@ -155,10 +190,19 @@ public class KnowledgeIngestAppService {
         try {
             result = documentIngestService.ingest(fileName, content, options);
         } catch (Exception e) {
-            // 失败：记原因 + 删 Qdrant 残留 + 删刚落盘的原文（都幂等，且不掩盖原始错误）
+            // 失败补偿（2026-11-30 M1 收窄）：**只记账本失败，不删向量、不删原文**。
+            //
+            // 旧写法是 markFailed → deleteByDocId → originalFiles.delete 三步全删。
+            // 重建（同一 docId 重传）失败时，这三步会把这篇文档的**全部副本**清空：
+            // 向量连同 payload.doc_content 一起没了，磁盘原文也被删——而 rebuild 脚本
+            // 上传的就是磁盘原文件本身，等于把唯一无损源删掉，69 篇一次跑错就再也回不来。
+            //
+            // 保留原文 = 天然回滚点：解析/切块/规模闸阶段的失败完全不碰向量，线上继续用旧块；
+            // 写入中途失败时旧向量可能已清，但磁盘原文还在，重传即可恢复。
+            // 真正要清理时走删除文档接口（那里是用户显式意图）。
             knowledgeDocService.markFailed(docId, e.getMessage());
-            qdrantRagService.deleteByDocId(docId);
-            originalFiles.delete(storedPath);
+            log.error("入库失败，已保留原有向量与原文以便回滚: docId={}, 文件={}, 原因={}",
+                    docId, fileName, e.getMessage());
             throw new OperationFailedException("入库失败：" + e.getMessage(), e);
         }
 

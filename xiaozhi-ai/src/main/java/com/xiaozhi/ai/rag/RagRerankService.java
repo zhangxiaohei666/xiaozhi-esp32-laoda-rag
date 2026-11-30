@@ -105,6 +105,23 @@ public class RagRerankService {
             // 调用方有义务先判 isEnabled()；这里兜底：null = "没有重排，走你的基线路径"
             return null;
         }
+        return doRerank(query, candidates);
+    }
+
+    /**
+     * 必定重排：<b>不看全局开关</b> {@code xiaozhi.rag.rerank.enabled}，只要求模型与 key 就绪。
+     *
+     * <p>为什么深检需要它：deep 的语义就是"宽召回 + 精排"，而全局重排默认是关的
+     * （关着时与历史基线逐位一致）。如果 deep 跟着全局开关走，默认配置下 deep = 宽召回但
+     * 不重排的裸检索，垃圾会直接进 prompt —— 那就不是"深度检索"，只是"更宽地乱查"。
+     *
+     * <p>失败语义与 {@link #rerank} 一致：返回 {@code null} = 重排没成，调用方走自己的降级路径。
+     */
+    public List<Document> rerankRequired(String query, List<Document> candidates) {
+        return doRerank(query, candidates);
+    }
+
+    private List<Document> doRerank(String query, List<Document> candidates) {
         if (candidates == null || candidates.size() < 2) {
             // 1 条候选不存在"顺序"，调一次 API 纯浪费 ~300ms
             return candidates;

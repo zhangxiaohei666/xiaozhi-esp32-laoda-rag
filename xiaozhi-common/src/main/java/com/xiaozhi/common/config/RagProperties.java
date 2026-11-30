@@ -34,6 +34,8 @@ public class RagProperties {
 
     private Rerank rerank = new Rerank();
 
+    private Deep deep = new Deep();
+
     private Knowledge knowledge = new Knowledge();
 
     /** 向量库连接参数。 */
@@ -134,6 +136,38 @@ public class RagProperties {
          * <p>2026-11-17 实测端点时延 260~420ms（20 条候选），2s 是给足余量的硬上限。
          */
         private int timeoutMs = 2000;
+    }
+
+    /**
+     * 深度检索（{@code knowledge_search_deep}）：常规检索落空时的补充查询。
+     *
+     * <p><b>它和 {@link Rerank} 是两套参数</b>：{@code rerank.*} 管注入链路与常规工具的
+     * 两段式检索；{@code deep.*} 只管深度检索工具。deep 的存在意义就是"宽召回 + 必精排"，
+     * 所以 {@code rerank-enabled} 独立于 {@code xiaozhi.rag.rerank.enabled} ——
+     * 全局重排关着时，deep 仍然要精排。
+     *
+     * <p><b>0.50 拒答门不适用于 deep</b>：deep 的触发条件就是"常规检索没找到"，
+     * 而常规检索返空最常见的原因正是"没有候选 ≥0.50"；deep 再过同一道门等于永远返回空。
+     * 这里只留 {@code recall-threshold=0.35} 作为"有没有候选"的门，
+     * 0.50/0.60 退到工具描述里由模型看首行分数自判（模型侧判据）。
+     */
+    @Data
+    public static class Deep {
+
+        /** 是否注册并启用深度检索工具。关掉后 {@code knowledge_search_deep} 不注册。 */
+        private boolean enabled = true;
+
+        /** 召回条数：比常规 10 更宽，受 {@code RetrievalService} 的 MAX_FETCH_K=50 封顶。 */
+        private int recallK = 20;
+
+        /** 召回阈值（不是拒答线）：0.35 取实测垃圾分上限附近，只为"有候选可重排"。 */
+        private double recallThreshold = 0.35;
+
+        /** 重排后注入条数。 */
+        private int topK = 5;
+
+        /** 是否必过重排（独立于全局 {@code xiaozhi.rag.rerank.enabled}）。 */
+        private boolean rerankEnabled = true;
     }
 
     /** 知识库文件与调试相关。 */

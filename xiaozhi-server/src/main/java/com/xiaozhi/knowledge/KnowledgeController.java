@@ -11,6 +11,7 @@ import com.xiaozhi.common.model.bo.KnowledgeDocBO;
 import com.xiaozhi.common.model.resp.KnowledgeCreateResultResp;
 import com.xiaozhi.common.model.resp.KnowledgeDetailResp;
 import com.xiaozhi.common.model.resp.KnowledgeDocResp;
+import com.xiaozhi.common.model.resp.KnowledgePingPublicResp;
 import com.xiaozhi.common.model.resp.KnowledgePingResp;
 import com.xiaozhi.common.model.resp.KnowledgeSearchResp;
 import com.xiaozhi.common.model.resp.KnowledgeStatsResp;
@@ -95,14 +96,22 @@ public class KnowledgeController extends BaseController {
     /**
      * RAG 连通性自检。
      *
-     * @return 各环节状态（Qdrant 可达性、集合是否存在、embedding 配置是否就绪）
+     * <p><b>分级返回</b>：管理员拿到完整诊断（Qdrant 地址、集合名、点数、embedding 配置、
+     * 异常摘要），用于排障；普通用户只拿到「可用 / 不可用」，不暴露任何内部地址、
+     * 集合名或异常栈。
+     *
+     * @return 管理员：各环节状态；普通用户：{@code available + message}
      */
     @GetMapping("/ping")
     @ResponseBody
     @SaCheckLogin
-    @Operation(summary = "RAG 连通性自检", description = "检查 Qdrant 是否可达、集合是否存在、embedding 配置是否就绪")
-    public ApiResponse<KnowledgePingResp> ping() {
-        return ApiResponse.success(toPingResp(qdrantRagService.ping()));
+    @Operation(summary = "RAG 连通性自检", description = "管理员返回完整诊断；普通用户只返回可用状态")
+    public ApiResponse<?> ping() {
+        Map<String, Object> data = qdrantRagService.ping();
+        if (knowledgeAccessGuard.isAdmin()) {
+            return ApiResponse.success(toPingResp(data));
+        }
+        return ApiResponse.success(toPublicPingResp(data));
     }
 
     // ==================== 入库（一步式：上传 + 解析入库） ====================
@@ -333,6 +342,19 @@ public class KnowledgeController extends BaseController {
         resp.setNote((String) data.get("note"));
         resp.setEmbeddingConfigured(asBool(data.get("embeddingConfigured")));
         resp.setHint((String) data.get("hint"));
+        return resp;
+    }
+
+    /** Map → 普通用户版自检出参：只回答「能不能用」，不携带任何诊断信息。 */
+    private static KnowledgePingPublicResp toPublicPingResp(Map<String, Object> data) {
+        boolean available = Boolean.TRUE.equals(asBool(data.get("enabled")))
+            && Boolean.TRUE.equals(asBool(data.get("qdrantReachable")))
+            && Boolean.TRUE.equals(asBool(data.get("collectionExists")))
+            && Boolean.TRUE.equals(asBool(data.get("embeddingConfigured")));
+
+        KnowledgePingPublicResp resp = new KnowledgePingPublicResp();
+        resp.setAvailable(available);
+        resp.setMessage(available ? "知识库可用" : "知识库暂不可用，请联系管理员");
         return resp;
     }
 

@@ -82,6 +82,14 @@ public interface KnowledgeDocService {
     void delete(Long id);
 
     /**
+     * 某用户名下的私人文档数（{@code scope=private}，所有状态都算）。
+     *
+     * <p>用于上传配额：processing / failed 也占名额，否则失败重传可以无限绕过；
+     * 删除后自然释放。管理员与 shared 文档不计入。
+     */
+    long countPrivateByOwner(Integer userId);
+
+    /**
      * 统计。
      *
      * @param ownerUserId 非空时只统计「自己的 或 共享的」；为 null 表示全量

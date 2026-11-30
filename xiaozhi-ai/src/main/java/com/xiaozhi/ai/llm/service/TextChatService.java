@@ -154,7 +154,12 @@ public class TextChatService {
         } else {
             ChatOptions chatOptions = ToolCallingChatOptions.builder()
                     .toolCallbacks(availableTools)
-                    .toolContext("conversationTimestamp", userInstant)
+                    // 网页链路同样要带 owner 与轮次号：工具护栏（ToolCallGuard）与工具执行期登记
+                    // 都靠 ToolCallActivityRegistry.keyOf 取键，而它要求 ownerId 是 String、turnId 是 Long。
+                    // 这里原来只传了 conversationTimestamp 且值是 Instant，keyOf 恒返回 null，
+                    // 护栏会对 HTTP 聊天完全失效。owner 约定见 Conversation「Web 场景: web:userId」。
+                    .toolContext(ToolSession.CONTEXT_OWNER_ID, conversation.getOwnerId())
+                    .toolContext(ToolSession.CONTEXT_TURN_ID, userInstant.toEpochMilli())
                     .build();
             prompt = new Prompt(messages, chatOptions);
             log.debug("网页聊天本轮可用工具 {} 个: {}", availableTools.size(),

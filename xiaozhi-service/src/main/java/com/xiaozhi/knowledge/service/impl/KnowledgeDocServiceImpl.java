@@ -205,9 +205,18 @@ public class KnowledgeDocServiceImpl implements KnowledgeDocService {
     }
 
     @Override
+    public long countPrivateByOwner(Integer userId) {
+        if (userId == null) {
+            return 0L;
+        }
+        return docMapper.selectCount(new LambdaQueryWrapper<KnowledgeDocDO>()
+            .eq(KnowledgeDocDO::getUserId, userId)
+            .eq(KnowledgeDocDO::getScope, KnowledgeDocBO.SCOPE_PRIVATE));
+    }
+
+    @Override
     @Transactional(rollbackFor = Exception.class)
-    public void delete(Long id) {
-        chunkMapper.delete(new LambdaQueryWrapper<KnowledgeChunkDO>().eq(KnowledgeChunkDO::getDocId, id));
+    public void delete(Long id) {        chunkMapper.delete(new LambdaQueryWrapper<KnowledgeChunkDO>().eq(KnowledgeChunkDO::getDocId, id));
         docMapper.deleteById(id);
         log.info("知识库账本已删除: id={}", id);
     }

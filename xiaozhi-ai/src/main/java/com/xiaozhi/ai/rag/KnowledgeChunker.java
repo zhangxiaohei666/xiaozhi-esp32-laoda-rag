@@ -1,0 +1,1135 @@
+package com.xiaozhi.ai.rag;
+
+import java.util.ArrayList;
+import java.util.Arrays;
+import java.util.List;
+import java.util.regex.Matcher;
+import java.util.regex.Pattern;
+
+/**
+ * 按 RAGFlow 切块机制对齐的切块器（2026-11-29 第二版）。
+ *
+ * <p><b>与第一版的区别</b>：第一版是"看着 RAGFlow 的思路自己写"，这一版<b>照搬它的算法骨架</b>，
+ * 只在三处按本项目语料做偏离（下面逐条标了原因）。
+ *
+ * <p><b>借的模板与算法</b>（RAGFlow 源码位置）：
+ * <ul>
+ *   <li>{@code rag/app/one.py} → {@link DocType#ONE} 整篇一块</li>
+ *   <li>{@code rag/app/qa.py} → {@link DocType#QA} 一问一答一块</li>
+ *   <li>{@code rag/app/laws.py} → {@link DocType#LAW} 按"第X条"聚块</li>
+ *   <li>{@code rag/app/book.py} 的 {@code hierarchical_merge} → {@link DocType#GENERAL} 祖先标题链 + 段落聚块</li>
+ *   <li>{@code rag/app/naive.py} 的 {@code naive_merge} → 无编号结构时顺序攒块</li>
+ *   <li>{@code rag/nlp/__init__.py} 的 {@code BULLET_PATTERN} / {@code bullets_category}
+ *       → {@link #bulletsCategory} 五组编号正则投票</li>
+ *   <li>{@code make_colon_as_title} → {@link #colonAsTitle} 冒号行提升为标题</li>
+ *   <li>Title Chunker 的"超 cap 在句子边界再切" → {@link #hardSplit}</li>
+ * </ul>
+ *
+ * <p><b>三处刻意的偏离</b>：
+ * <ol>
+ *   <li><b>表格整块原子</b>：RAGFlow 的 Table 模板是"一行一块 + 关键列"，那是给几百行 Excel 用的；
+ *       我们的校历/楼层表只有十几行，一行一块会碎成 30 字的渣。改用 General 的"表格上下文窗口"。</li>
+ *   <li><b>LAW 不劈条</b>：RAGFlow 的 laws 走 tree_merge，仍会在 token 上限处让步；
+ *       我们宁可块数不降，也不让"第四条的（二）"跑到下一块。</li>
+ *   <li><b>编号只取前三级</b>：RAGFlow 把"（一）（二）"也当祖先层级，我们的语料里它是正文内容，
+ *       当成标题会让每块挂一长串枚举链。章/节/一级序号进链，更深的留正文。</li>
+ * </ol>
+ *
+ * <p><b>与 RAGFlow 一致、第一版做错的地方</b>：标题<b>不是切点</b>。
+ * {@code hierarchical_merge} 里标题只用来挂祖先链，切点仍由 token 预算决定；
+ * 块内祖先链变化时补写一行进正文，所以 GENERAL 的二次合并<b>允许跨标题</b>（LAW 不允许）。
+ *
+ * <p><b>纯 JDK</b>：不依赖 Spring / slf4j，可单独 javac 编出来对一目录 md 跑离线体检。
+ */
+public final class KnowledgeChunker {
+
+    // ---------------------------------------------------------------- 参数（RAGFlow 口径）
+
+    /**
+     * 目标块长，<b>单位是 token 不是字</b>。
+     *
+     * <p>512 = RAGFlow Token Chunker / Title Chunker 的出厂默认（可调 1~2048 / 128~8000）。
+     * 中文约 1.5 字/token，512 token ≈ 750 汉字 —— 与第一版 750 字目标等效，
+     * 但英文、数字、URL 现在按 4 字符/token 单独计，不再被当汉字高估。
+     */
+    public static final int CHUNK_TOKEN_NUM = 512;
+
+    /** 整篇不超过这个 token 数就一块（RAGFlow {@code one}）。600 token ≈ 900 汉字。 */
+    static final int ONE_MAX_TOKENS = 600;
+
+    /**
+     * 二次合并阈值：不足这个 token 数的块并进相邻块。
+     *
+     * <p>218 是 RAGFlow {@code hierarchical_merge} 里写死的数（≈327 汉字）。
+     * 第一版用 120 字（≈80 token），比它保守得多，留下一堆 70~120 字碎块。
+     */
+    static final int MERGE_FLOOR_TOKENS = 218;
+
+    /**
+     * 相邻块重叠比例。RAGFlow Token Chunker 的 Overlapped percent 默认 <b>0</b>（可调 0~30%）。
+     *
+     * <p>本项目旧的 {@code OVERLAP=80} 字在 69 篇语料上一次没触发，是死参数；
+     * 这里对齐默认 0，常量留作"以后要开时改这里"的入口。
+     */
+    static final int OVERLAP_PERCENT = 0;
+
+    /**
+     * 表格上下文窗口（token）。RAGFlow 默认 0，可调 0~256；我们设 128。
+     *
+     * <p>把表格前面那段说明（"本学期校历安排如下"）带进表块，
+     * 否则命中校历第 8 周时模型不知道是哪一学期。
+     */
+    static final int TABLE_CONTEXT_TOKENS = 128;
+
+    /** 硬上限相对目标的放宽系数：枚举项/长条允许撑到 4/3 倍再切，避免把列表劈开。 */
+    private static final double STRETCH = 4.0 / 3.0;
+
+    /** 单标题字数上限（2026-11-21 按实测语料标定，不动）。 */
+    static final int HEADING_MAX = 45;
+
+    /** 整条标题路径上限（= 45 + 17，不动）。 */
+    static final int PATH_MAX = 62;
+
+    /** 导航栏识别：正文开头连续 ≥10 行、每行 ≤14 字且不含句末标点，才当菜单剥掉。 */
+    static final int NAV_MIN_RUN = 10;
+
+    static final int NAV_MAX_LEN = 14;
+
+    /** 冒号行提升为标题的最小尾长（RAGFlow {@code make_colon_as_title} 用 32）。 */
+    static final int COLON_TITLE_MIN_TAIL = 32;
+
+    // ---------------------------------------------------------------- BULLET_PATTERN（照搬五组）
+
+    /**
+     * 五组编号正则，对应 RAGFlow {@code rag/nlp/__init__.py} 的 BULLET_PATTERN。
+     * 组内顺序即层级：index 越小层级越高。正文不属于任何一级，记为 {@link #BODY_LEVEL}。
+     */
+    private static final Pattern[][] BULLET_PATTERN = {
+            // 组 0：中式法律（编 > 章 > 节 > 条 > （一））
+            {
+                    Pattern.compile("^第[零一二三四五六七八九十百千0-9]+编"),
+                    Pattern.compile("^第[零一二三四五六七八九十百千0-9]+章"),
+                    Pattern.compile("^第[零一二三四五六七八九十百千0-9]+节"),
+                    Pattern.compile("^第[零一二三四五六七八九十百千0-9]+条"),
+                    Pattern.compile("^[（(][零一二三四五六七八九十百]+[)）]")
+            },
+            // 组 1：阿拉伯（第1章 > 第1节 > 1. > 1.1 > 1.1.1 > 1.1.1.1）
+            {
+                    Pattern.compile("^第[0-9]+章"),
+                    Pattern.compile("^第[0-9]+节"),
+                    Pattern.compile("^[0-9]{1,2}[、．]\\s*\\S"),
+                    Pattern.compile("^[0-9]{1,2}\\.(?![0-9])\\s*\\S"),
+                    Pattern.compile("^[0-9]{1,2}\\.[0-9]{1,2}(?![0-9.])"),
+                    Pattern.compile("^[0-9]{1,2}\\.[0-9]{1,2}\\.[0-9]{1,2}(?![0-9.])")
+            },
+            // 组 2：混合（第一章 > 第一节 > 一、 > （一） > （1））
+            {
+                    Pattern.compile("^第[零一二三四五六七八九十百千0-9]+章"),
+                    Pattern.compile("^第[零一二三四五六七八九十百千0-9]+节"),
+                    Pattern.compile("^[一二三四五六七八九十]+[、.．]"),
+                    Pattern.compile("^[（(][一二三四五六七八九十百]+[)）]"),
+                    Pattern.compile("^[（(][0-9]+[)）]")
+            },
+            // 组 3：英文（PART > Chapter > Section > Article）
+            {
+                    Pattern.compile("^PART\\s+[IVX0-9]+", Pattern.CASE_INSENSITIVE),
+                    Pattern.compile("^Chapter\\s+[IVX0-9]+", Pattern.CASE_INSENSITIVE),
+                    Pattern.compile("^Section\\s+[0-9]+", Pattern.CASE_INSENSITIVE),
+                    Pattern.compile("^Article\\s+[0-9]+", Pattern.CASE_INSENSITIVE)
+            },
+            // 组 4：Markdown（# ~ ######）
+            {
+                    Pattern.compile("^#\\s+\\S"),
+                    Pattern.compile("^##\\s+\\S"),
+                    Pattern.compile("^###\\s+\\S"),
+                    Pattern.compile("^####\\s+\\S"),
+                    Pattern.compile("^#####\\s+\\S"),
+                    Pattern.compile("^######\\s+\\S")
+            }
+    };
+
+    /** 正文层级（不属于任何编号级别）。 */
+    private static final int BODY_LEVEL = 12;
+
+    /**
+     * 祖先槽位：0~5 给 Markdown 六级标题，6~8 给编号组的前三级（章 / 节 / 一、）。
+     *
+     * <p><b>为什么编号组只取前三级</b>：RAGFlow 把"（一）（二）"也当层级，
+     * 但我们的语料里枚举项是<b>正文内容</b>（"（三）教学院审核…"），
+     * 当成标题会让每块都挂一长串枚举链。所以只让章/节/一级序号进链，更深的留给正文。
+     */
+    private static final int ANCESTOR_SLOTS = 9;
+
+    private static final int NUMBERED_BASE = 6;
+
+    private static final Pattern HEADING = Pattern.compile("^(#{1,6})\\s+(.+)$");
+
+    private static final Pattern ARTICLE =
+            Pattern.compile("^第\\s*[一二三四五六七八九十百千零〇两0-9]+\\s*条");
+
+    private static final Pattern CHAPTER =
+            Pattern.compile("^第\\s*[一二三四五六七八九十百千零〇两0-9]+\\s*章");
+
+    private static final Pattern TABLE_ROW = Pattern.compile("^\\|.*\\|$");
+
+    private static final Pattern TABLE_SEP = Pattern.compile("^\\|[\\s:|\\-]+\\|$");
+
+    private static final Pattern ENUM_ITEM =
+            Pattern.compile("^[（(][一二三四五六七八九十百]+[）)]|^\\d+\\s*[.、．]");
+
+    private static final String[] META_KEYS = {"- 来源栏目：", "- 发布日期：", "- 原文链接："};
+
+    private static final String SENTENCE_ENDS = "。！？；!?;\n";
+
+    private KnowledgeChunker() {
+    }
+
+    // ---------------------------------------------------------------- 对外类型
+
+    public enum DocType {
+        TABLE, LAW, QA, ONE, GENERAL
+    }
+
+    public record Chunk(String text, String heading, DocType docType) {
+    }
+
+    public record Plan(DocType docType, String title, String body, List<Chunk> chunks) {
+    }
+
+    /** 解析出的片段：文本 + 它在选中编号组里的层级。 */
+    private record Section(String text, int level) {
+    }
+
+    // ---------------------------------------------------------------- token 计数
+
+    /**
+     * token 估算，对齐 RAGFlow 口径（它用 tiktoken 真数）。
+     *
+     * <p>换算依据：中文约 <b>1.5 字/token</b>、英文约 <b>4 字符/token</b>。
+     * 按字符类别分别累加，避免把 URL、日期、英文缩写当汉字高估 ——
+     * 语料里有大量 {@code https://…} 与 {@code 2026-10-23}，第一版按字数算会虚高。
+     *
+     * <p>这是估算：对"控制块长"这个用途，±10% 误差不改变切点落在哪。
+     */
+    public static int numTokens(String s) {
+        if (s == null || s.isEmpty()) {
+            return 0;
+        }
+        int cjk = 0;
+        int other = 0;
+        for (int i = 0; i < s.length(); i++) {
+            if (isCjk(s.charAt(i))) {
+                cjk++;
+            } else {
+                other++;
+            }
+        }
+        return (int) Math.ceil(cjk / 1.5 + other / 4.0);
+    }
+
+    private static boolean isCjk(char c) {
+        return (c >= 0x2E80 && c <= 0x9FFF) || (c >= 0xF900 && c <= 0xFAFF)
+                || (c >= 0xFF00 && c <= 0xFFEF);
+    }
+
+    // ---------------------------------------------------------------- 入口
+
+    public static Plan plan(String rawText, String fallbackTitle) {
+        String body = prepare(rawText);
+        DocType type = classify(body);
+        String title = titleOf(body, fallbackTitle);
+
+        List<Chunk> chunks = switch (type) {
+            case TABLE -> splitTable(body, title, type);
+            case LAW -> splitLaw(body, title, type);
+            case QA -> splitQa(body, title, type);
+            case ONE -> splitOne(body, title, type);
+            case GENERAL -> splitGeneral(body, title, type);
+        };
+        chunks = mergeSmall(chunks, type);
+
+        if (chunks.isEmpty() && !body.isBlank()) {
+            // 兜底只认预处理后的正文：整篇被剔成空（只剩三行元信息）时应当 0 块，
+            // 不能回头拿 rawText 兜出一个带 URL 的脏块
+            String content = nonHeadingText(body);
+            if (!content.isBlank()) {
+                chunks = List.of(new Chunk(withHeading(title, content), title, type));
+            }
+        }
+        return new Plan(type, title, body, chunks);
+    }
+
+    public static List<Chunk> split(String rawText, String fallbackTitle) {
+        return plan(rawText, fallbackTitle).chunks();
+    }
+
+    public static List<Chunk> split(String rawText) {
+        return split(rawText, "");
+    }
+
+    private static String nonHeadingText(String text) {
+        StringBuilder sb = new StringBuilder();
+        for (String raw : text.split("\n")) {
+            String line = raw.trim();
+            if (line.isEmpty() || HEADING.matcher(line).matches()) {
+                continue;
+            }
+            sb.append(line).append('\n');
+        }
+        return sb.toString().trim();
+    }
+
+    // ---------------------------------------------------------------- 预处理
+
+    /**
+     * 预处理：统一空白 → 剔三行重复元信息 → 剥导航栏 → 冒号行提升为标题。
+     *
+     * <p>前三步是本项目自己的（RAGFlow 没有导航栏这回事；剔 URL 对应 Dify 的标准预处理）；
+     * 最后一步是 RAGFlow book 模板的原文动作。
+     */
+    public static String prepare(String rawText) {
+        String text = normalize(rawText);
+        if (text.isEmpty()) {
+            return "";
+        }
+        String[] lines = text.split("\n", -1);
+
+        int separator = -1;
+        for (int i = 0; i < Math.min(lines.length, 40); i++) {
+            if ("---".equals(lines[i].trim())) {
+                separator = i;
+                break;
+            }
+        }
+
+        List<String> kept = new ArrayList<>(lines.length);
+        boolean headerOpen = separator < 0;
+        int seen = 0;
+        for (int i = 0; i < lines.length; i++) {
+            if (i == separator) {
+                continue;
+            }
+            String trimmed = lines[i].trim();
+            if (!trimmed.isEmpty()) {
+                seen++;
+            }
+            // 有 --- 分隔线就按线内算头部；没有分隔线时，前 10 个非空行内的元信息行同样剔掉
+            // （实测语料里有只写了三行元信息、没画分隔线的空壳页）
+            boolean headerZone = separator > 0 ? i < separator : (headerOpen || seen <= 10);
+            if (headerZone && startsWithMeta(trimmed)) {
+                continue;
+            }
+            if (separator <= 0 && !trimmed.isEmpty()) {
+                headerOpen = false;
+            }
+            kept.add(lines[i]);
+        }
+        return colonAsTitle(stripNavigation(String.join("\n", kept).trim()));
+    }
+
+    private static boolean startsWithMeta(String line) {
+        for (String key : META_KEYS) {
+            if (line.startsWith(key)) {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    /**
+     * 冒号行提升（RAGFlow {@code make_colon_as_title}），<b>本项目收紧了四条</b>。
+     *
+     * <p>RAGFlow 这条规则是给 PDF 抽出来的书籍文本用的；直接搬到我们的语料 + 用户上传的
+     * txt 上会误伤三类行（实测样本见方案文档）：
+     * <ul>
+     *   <li>{@code 周一 8:00-12:00 …} —— 半角冒号是时间，被拆成"## 周一 8" + "00-12:00…"</li>
+     *   <li>{@code 答：先在办事大厅挂失…} —— QA 的答句被拆成"## 答" + 正文</li>
+     *   <li>制表符表格行 —— 整行被拆散</li>
+     * </ul>
+     * 所以：<b>只认全角"："</b>、冒号前紧邻数字（时间/比分）不提升、排除问答标签、排除含制表符的行。
+     * 编号小标题（"4、借阅期限：…"）仍然提升 —— 第一版收紧过头把它一起挡了，已回退。
+     */
+    static String colonAsTitle(String text) {
+        if (text.isEmpty()) {
+            return text;
+        }
+        List<String> out = new ArrayList<>();
+        for (String raw : text.split("\n", -1)) {
+            String line = raw.trim();
+            int idx = line.indexOf('：');
+            String head = idx > 0 ? line.substring(0, idx) : "";
+            boolean labelOnly = head.equals("问") || head.equals("答") || head.equals("Q") || head.equals("A");
+            // 冒号前紧邻数字 = 时间/比分（8：50、14：30），不是标题
+            boolean timeLike = idx > 0 && Character.isDigit(line.charAt(idx - 1));
+            if (idx > 0 && idx <= 20 && !labelOnly && !timeLike
+                    && line.indexOf('\t') < 0
+                    && !line.startsWith("#") && !line.startsWith("|") && !line.startsWith("-")
+                    && line.length() - idx - 1 >= COLON_TITLE_MIN_TAIL) {
+                out.add("## " + head);
+                out.add(line.substring(idx + 1).trim());
+                continue;
+            }
+            out.add(raw);
+        }
+        return String.join("\n", out);
+    }
+
+    static String stripNavigation(String text) {
+        if (text.isEmpty()) {
+            return text;
+        }
+        String[] lines = text.split("\n", -1);
+        int index = 0;
+        while (index < lines.length) {
+            String line = lines[index].trim();
+            if (line.isEmpty() || HEADING.matcher(line).matches()) {
+                index++;
+                continue;
+            }
+            break;
+        }
+        int run = 0;
+        int cursor = index;
+        while (cursor < lines.length) {
+            String line = lines[cursor].trim();
+            if (line.isEmpty()) {
+                cursor++;
+                continue;
+            }
+            if (line.startsWith("#") || line.startsWith("|") || isTableRow(line)) {
+                // ⚠️ 2026-11-30：制表符表格行必须在这里 break。
+                //    值班表/课程表这类「短单元格 + 连续 10 行以上」的表，
+                //    每行长度 ≤14 又不以句号结尾，会被整段误判成网页导航菜单删光 ——
+                //    实测「部门0\t周一\t周二\t周三」×10 行 → 0 块，整篇内容静默丢失。
+                break;
+            }
+            if (line.length() <= NAV_MAX_LEN && !endsWithSentence(line)) {
+                run++;
+                cursor++;
+                continue;
+            }
+            break;
+        }
+        if (run < NAV_MIN_RUN) {
+            return text;
+        }
+        return String.join("\n", Arrays.copyOfRange(lines, cursor, lines.length)).trim();
+    }
+
+    private static boolean endsWithSentence(String line) {
+        char last = line.charAt(line.length() - 1);
+        return "。！？；".indexOf(last) >= 0;
+    }
+
+    private static boolean isEnumeration(String line) {
+        return ENUM_ITEM.matcher(line).lookingAt();
+    }
+
+    public static String normalize(String text) {
+        if (text == null) {
+            return "";
+        }
+        String s = text.replace("\r\n", "\n").replace('\r', '\n').replace('\u00a0', ' ');
+        // ⚠️ 只压空格，**保留制表符**：用户从 Excel/网页复制来的表格，制表符是唯一的结构信号，
+        //    旧写法 [ \t]+ → " " 会把整张表压成空格对齐的普通段落，表格再也认不出来。
+        s = s.replaceAll(" {2,}", " ");
+        s = s.replaceAll("\n{3,}", "\n\n");
+        return s.trim();
+    }
+
+    /** 表格行：Markdown 管道行，或含 ≥2 个制表符的行（用户从 Excel/网页粘贴的形态）。 */
+    private static boolean isTableRow(String line) {
+        if (TABLE_ROW.matcher(line).matches()) {
+            return true;
+        }
+        int tabs = 0;
+        for (int i = 0; i < line.length(); i++) {
+            if (line.charAt(i) == '\t') {
+                tabs++;
+            }
+        }
+        return tabs >= 2;
+    }
+
+    // ---------------------------------------------------------------- bullets_category
+
+    /**
+     * 五组编号正则投票，返回命中最多的组号；一组都没中返回 -1。
+     *
+     * <p>RAGFlow {@code bullets_category} 的原逻辑：不猜文档是什么，让编号风格自己投票。
+     * 制度类投组 0，抓下来的 md 通知投组 4，纯文本通知一组不中 → 退回 naive。
+     */
+    static int bulletsCategory(List<String> lines) {
+        int best = -1;
+        int bestHits = 0;
+        for (int g = 0; g < BULLET_PATTERN.length; g++) {
+            int hits = 0;
+            for (String line : lines) {
+                if (levelIn(g, line) >= 0) {
+                    hits++;
+                }
+            }
+            if (hits > bestHits) {
+                bestHits = hits;
+                best = g;
+            }
+        }
+        return best;
+    }
+
+    /** 某行在第 g 组里属于第几级；不属于返回 -1。从最深层往上匹配，"### x" 不会被判成 "# x"。 */
+    private static int levelIn(int group, String line) {
+        Pattern[] patterns = BULLET_PATTERN[group];
+        for (int i = patterns.length - 1; i >= 0; i--) {
+            if (patterns[i].matcher(line).find()) {
+                return i;
+            }
+        }
+        return -1;
+    }
+
+    /**
+     * 切片：Markdown 标题按 # 深度占 0~5 槽，编号行按胜出组的前三级占 6~8 槽，其余是正文。
+     *
+     * <p>两套结构<b>同时生效</b>：我们的语料是"md 文件里装着中文编号"，
+     * 只认一套会漏掉另一套（第一版只认 md，所以"一、二、"完全没有上下文）。
+     */
+    private static List<Section> sections(String text, int group) {
+        List<Section> out = new ArrayList<>();
+        for (String raw : text.split("\n")) {
+            String line = raw.trim();
+            if (line.isEmpty()) {
+                continue;
+            }
+            Matcher md = HEADING.matcher(line);
+            if (md.matches()) {
+                out.add(new Section(line, md.group(1).length() - 1));
+                continue;
+            }
+            int lv = group < 0 ? -1 : levelIn(group, line);
+            int level = (lv >= 0 && lv <= 2) ? NUMBERED_BASE + lv : BODY_LEVEL;
+            out.add(new Section(line, level));
+        }
+        return out;
+    }
+
+    // ---------------------------------------------------------------- 分类
+
+    /**
+     * 路由到五种切法，判定顺序即优先级。
+     *
+     * <p>RAGFlow 是让用户建库时选模板；我们没有那个交互，所以用规则自动选。
+     * 阈值按 69 篇真实语料标定。
+     */
+    public static DocType classify(String text) {
+        if (text == null || text.isBlank()) {
+            return DocType.GENERAL;
+        }
+        int tableRows = 0;
+        int tabRows = 0;
+        boolean hasTableSeparator = false;
+        int articles = 0;
+        int questions = 0;
+
+        for (String raw : text.split("\n")) {
+            String line = raw.trim();
+            if (line.isEmpty()) {
+                continue;
+            }
+            if (isTableRow(line)) {
+                tableRows++;
+                if (line.indexOf('\t') >= 0) {
+                    tabRows++;
+                }
+                if (TABLE_SEP.matcher(line).matches()) {
+                    hasTableSeparator = true;
+                }
+            }
+            if (ARTICLE.matcher(line).lookingAt()) {
+                articles++;
+            }
+            if (line.endsWith("？") || line.endsWith("?")) {
+                questions++;
+            }
+        }
+        if (tableRows >= 8 && (hasTableSeparator || tabRows >= 8)) {
+            return DocType.TABLE;
+        }
+        if (articles >= 5) {
+            return DocType.LAW;
+        }
+        if (questions >= 8) {
+            return DocType.QA;
+        }
+        if (numTokens(text) <= ONE_MAX_TOKENS) {
+            return DocType.ONE;
+        }
+        return DocType.GENERAL;
+    }
+
+    static String titleOf(String text, String fallbackTitle) {
+        if (text != null) {
+            int checked = 0;
+            for (String raw : text.split("\n")) {
+                String line = raw.trim();
+                if (line.isEmpty()) {
+                    continue;
+                }
+                Matcher m = HEADING.matcher(line);
+                if (m.matches() && m.group(1).length() == 1) {
+                    return capHeadingText(m.group(2).trim());
+                }
+                if (++checked >= 6) {
+                    break;
+                }
+            }
+        }
+        return fallbackTitle == null ? "" : fallbackTitle;
+    }
+
+    // ---------------------------------------------------------------- GENERAL：book / naive
+
+    /**
+     * GENERAL：先投票，有编号结构走 book 的层级合并，没有就退回 naive 顺序攒块。
+     * 这就是 RAGFlow book.py 的两条分支。
+     */
+    static List<Chunk> splitGeneral(String text, String title, DocType type) {
+        List<String> lines = new ArrayList<>();
+        for (String raw : text.split("\n")) {
+            String line = raw.trim();
+            if (!line.isEmpty()) {
+                lines.add(line);
+            }
+        }
+        int group = bulletsCategory(lines);
+        if (group < 0) {
+            return naiveMerge(sections(text, -1), title, type);
+        }
+        return hierarchicalMerge(sections(text, group), group, title, type);
+    }
+
+    /**
+     * book 的 {@code hierarchical_merge}：**以正文段落为单位攒块，标题只作祖先链**。
+     *
+     * <p>这是 RAGFlow 的核心做法，也是第一版最大的误解来源：第一版"遇到标题就切一刀"，
+     * 结果通知里的"一、二、三、"每个都成了切点，碎块遍地。RAGFlow 不这么干 ——
+     * 标题只用来给段落挂上下文，切点仍然只由 token 预算决定。
+     *
+     * <p>链的落法：块首用 heading 前缀带一份（payload / 账本要用），
+     * 块内如果链变了，就把新链作为一行写进正文 —— 这样跨标题合并不会丢结构，
+     * 与 RAGFlow"链在正文里"的效果一致。
+     */
+    private static List<Chunk> hierarchicalMerge(List<Section> sections, int group,
+                                                 String title, DocType type) {
+        List<Chunk> out = new ArrayList<>();
+        StringBuilder buffer = new StringBuilder();
+        int bufTokens = 0;
+        String chunkHeading = title;
+        String currentChain = "";
+        String[] ancestors = new String[ANCESTOR_SLOTS];
+
+        for (Section sec : sections) {
+            if (sec.level() < ANCESTOR_SLOTS) {
+                // 标题：只更新祖先链，**不切块**
+                ancestors[sec.level()] = capHeadingText(stripHash(sec.text()));
+                Arrays.fill(ancestors, sec.level() + 1, ancestors.length, null);
+                continue;
+            }
+            String chain = capHeadingPath(joinAncestors(ancestors));
+            String line = stripHash(sec.text());
+            // 块首的链已经在 heading 前缀里，正文不再重复写；只有块内链变了才补一行
+            boolean chainChanged = buffer.length() > 0 && !chain.equals(currentChain);
+            String piece = chainChanged && !chain.isEmpty() ? chain + "\n" + line : line;
+            int cost = numTokens(piece) + 1;
+
+            if (bufTokens > 0 && bufTokens + cost > CHUNK_TOKEN_NUM) {
+                flushGeneral(out, buffer, chunkHeading, type);
+                bufTokens = 0;
+                currentChain = "";
+                piece = line;
+                cost = numTokens(piece) + 1;
+            }
+            if (buffer.length() == 0) {
+                chunkHeading = chain.isEmpty() ? title : chain;
+            }
+            buffer.append(piece).append('\n');
+            bufTokens += cost;
+            currentChain = chain;
+        }
+        flushGeneral(out, buffer, chunkHeading, type);
+        return out;
+    }
+
+    /**
+     * 返回本篇被当作"结构标题"的行（Markdown 标题 + 胜出编号组的前三级）。
+     *
+     * <p>这些行进 heading 祖先链、不进正文，离线零丢失校验要按这个口径还原应有正文。
+     */
+    public static java.util.Set<String> structureLines(String preparedBody) {
+        java.util.Set<String> out = new java.util.LinkedHashSet<>();
+        if (preparedBody == null || preparedBody.isBlank()) {
+            return out;
+        }
+        List<String> lines = new ArrayList<>();
+        for (String raw : preparedBody.split("\n")) {
+            String line = raw.trim();
+            if (!line.isEmpty()) {
+                lines.add(line);
+            }
+        }
+        int group = bulletsCategory(lines);
+        for (Section sec : sections(preparedBody, group)) {
+            if (sec.level() < ANCESTOR_SLOTS) {
+                out.add(sec.text());
+            }
+        }
+        return out;
+    }
+
+    private static String joinAncestors(String[] ancestors) {
+        List<String> parts = new ArrayList<>();
+        for (String a : ancestors) {
+            if (a != null && !a.isEmpty()) {
+                parts.add(a);
+            }
+        }
+        return String.join(" > ", parts);
+    }
+
+    /** naive 的 {@code naive_merge}：无编号结构时顺序攒到 token 上限封块，超限按句末标点再切。 */
+    private static List<Chunk> naiveMerge(List<Section> sections, String title, DocType type) {
+        List<Chunk> out = new ArrayList<>();
+        StringBuilder buffer = new StringBuilder();
+        int bufTokens = 0;
+        for (Section sec : sections) {
+            String line = stripHash(sec.text());
+            int cost = numTokens(line) + 1;
+            if (bufTokens > 0 && bufTokens + cost > CHUNK_TOKEN_NUM) {
+                flushGeneral(out, buffer, title, type);
+                bufTokens = 0;
+            }
+            buffer.append(line).append('\n');
+            bufTokens += cost;
+        }
+        flushGeneral(out, buffer, title, type);
+        return out;
+    }
+
+    private static void flushGeneral(List<Chunk> out, StringBuilder buffer, String heading, DocType type) {
+        String body = buffer.toString().trim();
+        buffer.setLength(0);
+        if (body.isEmpty()) {
+            return;
+        }
+        for (String piece : hardSplit(body, bodyTokenLimit(heading))) {
+            out.add(new Chunk(withHeading(heading, piece), heading, type));
+        }
+    }
+
+    // ---------------------------------------------------------------- LAW
+
+    /**
+     * laws：切点只落在"第X条"行首，连续短条攒到目标 token 数。
+     *
+     * <p><b>偏离 RAGFlow</b>：它的 tree_merge 仍会在 token 上限处把一条切开；我们不让 ——
+     * 实测 55 号被平切后"第四条"的（一）在块 0、（二）在块 1，命中哪块都答不全。
+     */
+    static List<Chunk> splitLaw(String text, String title, DocType type) {
+        List<Chunk> out = new ArrayList<>();
+        StringBuilder buffer = new StringBuilder();
+        int bufTokens = 0;
+        String chapter = "";
+        int hard = (int) (CHUNK_TOKEN_NUM * STRETCH);
+        boolean skippedH1 = false;
+
+        for (String raw : text.split("\n")) {
+            String line = stripHash(raw);
+            if (line.isEmpty()) {
+                continue;
+            }
+            // 文档大标题已在 heading 前缀里，不进正文（否则首块块首是标题而不是"第X条"）
+            Matcher h1 = HEADING.matcher(raw.trim());
+            if (!skippedH1 && h1.matches() && h1.group(1).length() == 1) {
+                skippedH1 = true;
+                continue;
+            }
+            if (CHAPTER.matcher(line).lookingAt() && line.length() <= 40) {
+                if (bufTokens < MERGE_FLOOR_TOKENS && !out.isEmpty()) {
+                    String body = buffer.toString().trim();
+                    String withChapter = chapter.isEmpty() ? body : chapter + "\n" + body;
+                    if (!tryAppendToLast(out, withChapter, type)) {
+                        flushLaw(out, buffer, title, chapter, type);
+                    }
+                    buffer.setLength(0);
+                    bufTokens = 0;
+                } else if (bufTokens > 0) {
+                    flushLaw(out, buffer, title, chapter, type);
+                    bufTokens = 0;
+                }
+                chapter = line;
+                continue;
+            }
+            int cost = numTokens(line) + 1;
+            if (ARTICLE.matcher(line).lookingAt() && bufTokens >= CHUNK_TOKEN_NUM * 3 / 5) {
+                flushLaw(out, buffer, title, chapter, type);
+                bufTokens = 0;
+            }
+            if (bufTokens + cost > hard) {
+                flushLaw(out, buffer, title, chapter, type);
+                bufTokens = 0;
+            }
+            buffer.append(line).append('\n');
+            bufTokens += cost;
+        }
+        flushLaw(out, buffer, title, chapter, type);
+        return out;
+    }
+
+    private static void flushLaw(List<Chunk> out, StringBuilder buffer, String title,
+                                 String chapter, DocType type) {
+        String body = buffer.toString().trim();
+        buffer.setLength(0);
+        if (body.isEmpty()) {
+            return;
+        }
+        String heading = chapter.isEmpty() ? title : capHeadingPath(title + " > " + chapter);
+        for (String piece : hardSplit(body, bodyTokenLimit(heading))) {
+            out.add(new Chunk(withHeading(heading, piece), heading, type));
+        }
+    }
+
+    // ---------------------------------------------------------------- QA / ONE / TABLE
+
+    /** qa：一问一答一块，答案跟着问题走。 */
+    static List<Chunk> splitQa(String text, String title, DocType type) {
+        List<Chunk> out = new ArrayList<>();
+        StringBuilder buffer = new StringBuilder();
+        int bufTokens = 0;
+        int hard = (int) (CHUNK_TOKEN_NUM * STRETCH);
+        boolean skippedH1 = false;
+        boolean seenQuestion = false;
+
+        for (String raw : text.split("\n")) {
+            String line = stripHash(raw);
+            if (line.isEmpty()) {
+                continue;
+            }
+            // 文档大标题只作 heading 前缀，不能自己占一块（否则首块是个只有标题的空块）
+            Matcher h1 = HEADING.matcher(raw.trim());
+            if (!skippedH1 && h1.matches() && h1.group(1).length() == 1) {
+                skippedH1 = true;
+                continue;
+            }
+            boolean question = line.endsWith("？") || line.endsWith("?")
+                    || line.startsWith("问：") || line.startsWith("问:");
+            // 用户上传的纯文本没有 # 号，首行"校园卡常见问题"这类短标题不是 H1，
+            // 不能因为下一行是问句就把它单独切成一块（实测曾产出 18 字的标题空块）。
+            // 处理：并进第一问所在的块，字符一行不丢。
+            if (question && buffer.length() > 0 && seenQuestion) {
+                flushQa(out, buffer, title, type);
+                bufTokens = 0;
+            }
+            if (question) {
+                seenQuestion = true;
+            }
+            int cost = numTokens(line) + 1;
+            if (bufTokens + cost > hard) {
+                flushQa(out, buffer, title, type);
+                bufTokens = 0;
+            }
+            buffer.append(line).append('\n');
+            bufTokens += cost;
+        }
+        flushQa(out, buffer, title, type);
+        return out;
+    }
+
+    private static void flushQa(List<Chunk> out, StringBuilder buffer, String title, DocType type) {
+        String body = buffer.toString().trim();
+        buffer.setLength(0);
+        if (body.isEmpty()) {
+            return;
+        }
+        for (String piece : hardSplit(body, bodyTokenLimit(title))) {
+            out.add(new Chunk(withHeading(title, piece), title, type));
+        }
+    }
+
+    /**
+     * 表格：整块原子 + 表头随行 + 前文窗口。
+     *
+     * <p>借 General 的"图表上下文窗口"（{@link #TABLE_CONTEXT_TOKENS}），
+     * 不是 Table 模板的"一行一块"—— 我们的表只有十几行，一行一块会碎成 30 字。
+     */
+    static List<Chunk> splitTable(String text, String title, DocType type) {
+        List<List<String>> blocks = new ArrayList<>();
+        List<Boolean> tableBlock = new ArrayList<>();
+        List<String> current = new ArrayList<>();
+        Boolean currentIsTable = null;
+
+        for (String raw : text.split("\n")) {
+            String line = stripHash(raw);
+            if (line.isEmpty()) {
+                continue;
+            }
+            boolean isTable = isTableRow(line);
+            if (currentIsTable != null && isTable != currentIsTable) {
+                blocks.add(current);
+                tableBlock.add(currentIsTable);
+                current = new ArrayList<>();
+            }
+            currentIsTable = isTable;
+            current.add(line);
+        }
+        if (!current.isEmpty()) {
+            blocks.add(current);
+            tableBlock.add(currentIsTable);
+        }
+
+        List<Chunk> out = new ArrayList<>();
+        List<String> pack = new ArrayList<>();
+        int tokens = 0;
+
+        for (int b = 0; b < blocks.size(); b++) {
+            List<String> unit = blocks.get(b);
+            // Markdown 表：首行表头 + 第二行分隔线；制表符表：只有首行表头，没有分隔线
+            int headLines = unit.size() > 1 && TABLE_SEP.matcher(unit.get(1)).matches() ? 2
+                    : (unit.size() > 1 && unit.get(0).indexOf('\t') >= 0 ? 1 : 0);
+            boolean isTable = tableBlock.get(b) && headLines > 0;
+            int unitTokens = numTokens(String.join("\n", unit));
+            boolean isContext = !isTable && b + 1 < blocks.size() && tableBlock.get(b + 1)
+                    && unitTokens <= TABLE_CONTEXT_TOKENS;
+
+            if (!pack.isEmpty() && tokens + unitTokens > CHUNK_TOKEN_NUM && !isContext) {
+                out.add(tableChunk(pack, title, type));
+                pack = new ArrayList<>();
+                tokens = 0;
+            }
+            if (isTable && unitTokens > (int) (CHUNK_TOKEN_NUM * STRETCH)) {
+                out.addAll(splitOversizeTable(unit, headLines, title, type));
+                continue;
+            }
+            pack.addAll(unit);
+            tokens += unitTokens;
+        }
+        if (!pack.isEmpty()) {
+            out.add(tableChunk(pack, title, type));
+        }
+        return out;
+    }
+
+    private static List<Chunk> splitOversizeTable(List<String> unit, int headLines,
+                                                  String title, DocType type) {
+        List<String> head = unit.subList(0, headLines);
+        List<Chunk> out = new ArrayList<>();
+        List<String> chunk = new ArrayList<>(head);
+        int tokens = numTokens(String.join("\n", head));
+        int hard = (int) (CHUNK_TOKEN_NUM * STRETCH);
+        for (String row : unit.subList(headLines, unit.size())) {
+            int cost = numTokens(row) + 1;
+            if (tokens + cost > hard && chunk.size() > headLines) {
+                out.add(tableChunk(chunk, title, type));
+                chunk = new ArrayList<>(head);
+                tokens = numTokens(String.join("\n", head));
+            }
+            chunk.add(row);
+            tokens += cost;
+        }
+        if (chunk.size() > headLines) {
+            out.add(tableChunk(chunk, title, type));
+        }
+        return out;
+    }
+
+    private static Chunk tableChunk(List<String> lines, String title, DocType type) {
+        return new Chunk(withHeading(title, String.join("\n", lines).trim()), title, type);
+    }
+
+    /** one：整篇一块。子标题保留为正文（去 # 号），短文的节名本身就是检索关键词。 */
+    static List<Chunk> splitOne(String text, String title, DocType type) {
+        StringBuilder body = new StringBuilder();
+        boolean firstHeading = true;
+        for (String raw : text.split("\n")) {
+            String line = raw.trim();
+            if (line.isEmpty()) {
+                continue;
+            }
+            Matcher m = HEADING.matcher(line);
+            if (m.matches()) {
+                if (m.group(1).length() == 1 && firstHeading) {
+                    firstHeading = false;
+                    continue;
+                }
+                line = m.group(2).trim();
+            }
+            body.append(line).append('\n');
+        }
+        String content = body.toString().trim();
+        if (content.isEmpty()) {
+            return List.of();
+        }
+        return List.of(new Chunk(withHeading(title, content), title, type));
+    }
+
+    // ---------------------------------------------------------------- 切分与合并
+
+    /**
+     * 超 cap 按句子边界再切（RAGFlow Title Chunker 的行为）。
+     *
+     * <p>在 {@code [cap*0.55, cap]} 的字符窗口里找最后一个句末标点；找不到才硬切。
+     * 旧实现"切完回退 80 字造重叠"在 69 篇语料上一次没触发，真触发还会制造重复块。
+     */
+    static List<String> hardSplit(String text, int tokenLimit) {
+        List<String> out = new ArrayList<>();
+        String rest = text;
+        while (numTokens(rest) > tokenLimit) {
+            int cut = sentenceCut(rest, tokenLimit);
+            String piece = rest.substring(0, cut).trim();
+            if (!piece.isEmpty()) {
+                out.add(piece);
+            }
+            rest = rest.substring(cut).trim();
+        }
+        if (!rest.isEmpty()) {
+            out.add(rest);
+        }
+        return out;
+    }
+
+    static int sentenceCut(String text, int tokenLimit) {
+        int upper = Math.min(text.length(), charWindow(text, tokenLimit));
+        int floor = (int) (upper * 0.55);
+        int best = -1;
+        for (int i = 0; i < upper; i++) {
+            if (SENTENCE_ENDS.indexOf(text.charAt(i)) >= 0) {
+                best = i + 1;
+            }
+        }
+        return best >= floor ? best : upper;
+    }
+
+    /** token 预算换算成字符窗口（按实际中英混排逐字符累加）。 */
+    private static int charWindow(String text, int tokenLimit) {
+        int cjk = 0;
+        int other = 0;
+        for (int i = 0; i < text.length(); i++) {
+            if (isCjk(text.charAt(i))) {
+                cjk++;
+            } else {
+                other++;
+            }
+            if (Math.ceil(cjk / 1.5 + other / 4.0) > tokenLimit) {
+                return i;
+            }
+        }
+        return text.length();
+    }
+
+    /** 正文可用 token 额度：heading 前缀也占预算。 */
+    static int bodyTokenLimit(String heading) {
+        int prefix = heading == null || heading.isEmpty() ? 0 : numTokens(heading) + 1;
+        return Math.max(140, (int) (CHUNK_TOKEN_NUM * STRETCH) - prefix);
+    }
+
+    private static String withHeading(String heading, String body) {
+        return heading == null || heading.isEmpty() ? body : heading + "\n" + body;
+    }
+
+    private static String stripHash(String raw) {
+        String line = raw.trim();
+        if (line.isEmpty()) {
+            return "";
+        }
+        Matcher m = HEADING.matcher(line);
+        return m.matches() ? m.group(2).trim() : line;
+    }
+
+    private static boolean tryAppendToLast(List<Chunk> out, String body, DocType type) {
+        if (body == null || body.isBlank() || out.isEmpty()) {
+            return true;
+        }
+        Chunk last = out.get(out.size() - 1);
+        if (numTokens(last.text()) + numTokens(body) + 1 > (int) (CHUNK_TOKEN_NUM * STRETCH)) {
+            return false;
+        }
+        out.set(out.size() - 1, new Chunk(last.text() + "\n" + body, last.heading(), type));
+        return true;
+    }
+
+    /**
+     * 二次合并（RAGFlow {@code hierarchical_merge} 的 218 token 规则）。
+     *
+     * <p>两遍：先往前并，装不下再往后并。<b>同 heading 才并</b> ——
+     * 祖先链在 heading 前缀里，跨标题合并会把链丢掉（RAGFlow 链在正文里所以敢跨）。
+     * QA 不合并：一问一答是最小语义单位。
+     */
+    static List<Chunk> mergeSmall(List<Chunk> chunks, DocType type) {
+        if (type == DocType.QA || chunks.size() < 2) {
+            return chunks;
+        }
+        // GENERAL 的祖先链已写进正文（RAGFlow 的做法），跨标题合并不丢结构，故放开；
+        // LAW / TABLE / ONE 的章名只在 heading 前缀里，仍要求同 heading 才并。
+        boolean crossHeading = type == DocType.GENERAL;
+        int hard = (int) (CHUNK_TOKEN_NUM * STRETCH);
+        List<Chunk> out = new ArrayList<>();
+        for (Chunk chunk : chunks) {
+            if (!out.isEmpty() && numTokens(chunk.text()) < MERGE_FLOOR_TOKENS) {
+                Chunk last = out.get(out.size() - 1);
+                if ((crossHeading || last.heading().equals(chunk.heading()))
+                        && numTokens(last.text()) + numTokens(chunk.text()) + 1 <= hard) {
+                    out.set(out.size() - 1,
+                            new Chunk(last.text() + "\n" + bodyOf(chunk), last.heading(), type));
+                    continue;
+                }
+            }
+            out.add(chunk);
+        }
+        List<Chunk> merged = new ArrayList<>(out.size());
+        for (int i = 0; i < out.size(); i++) {
+            Chunk chunk = out.get(i);
+            if (numTokens(chunk.text()) < MERGE_FLOOR_TOKENS && i + 1 < out.size()) {
+                Chunk next = out.get(i + 1);
+                if ((crossHeading || next.heading().equals(chunk.heading()))
+                        && numTokens(chunk.text()) + numTokens(next.text()) + 1 <= hard) {
+                    merged.add(new Chunk(chunk.text() + "\n" + bodyOf(next), chunk.heading(), type));
+                    i++;
+                    continue;
+                }
+            }
+            merged.add(chunk);
+        }
+        return merged;
+    }
+
+    private static String bodyOf(Chunk chunk) {
+        String text = chunk.text();
+        String heading = chunk.heading();
+        if (heading != null && !heading.isEmpty() && text.startsWith(heading)) {
+            return text.substring(heading.length()).trim();
+        }
+        return text;
+    }
+
+    // ---------------------------------------------------------------- 标题截断
+
+    static String capHeadingText(String title) {
+        if (title == null || title.length() <= HEADING_MAX) {
+            return title;
+        }
+        return "…" + title.substring(title.length() - (HEADING_MAX - 1));
+    }
+
+    static String capHeadingPath(String joinedPath) {
+        if (joinedPath == null || joinedPath.length() <= PATH_MAX) {
+            return joinedPath;
+        }
+        String[] parts = joinedPath.split(" > ");
+        for (int drop = 0; drop < parts.length - 1; drop++) {
+            String candidate = String.join(" > ", Arrays.copyOfRange(parts, drop + 1, parts.length));
+            if (candidate.length() <= PATH_MAX) {
+                return candidate;
+            }
+        }
+        return parts[parts.length - 1];
+    }
+}

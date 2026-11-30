@@ -113,11 +113,15 @@ public class XiaoZhiToolCallingManager implements ToolCallingManager, Applicatio
 
     private final ToolCallActivityRegistry toolCallActivity;
 
+    /** 同一工具本轮次数与重复调用护栏；它只拦次数，不管权限与业务校验 */
+    private final ToolCallGuard toolCallGuard;
+
     private ToolCallingObservationConvention observationConvention = DEFAULT_OBSERVATION_CONVENTION;
 
     public XiaoZhiToolCallingManager(ObservationRegistry observationRegistry, ToolCallbackResolver toolCallbackResolver,
                                      ToolExecutionExceptionProcessor toolExecutionExceptionProcessor,
-                                     ToolCallActivityRegistry toolCallActivity) {
+                                     ToolCallActivityRegistry toolCallActivity,
+                                     ToolCallGuard toolCallGuard) {
         Assert.notNull(observationRegistry, "observationRegistry cannot be null");
         Assert.notNull(toolCallbackResolver, "toolCallbackResolver cannot be null");
         Assert.notNull(toolExecutionExceptionProcessor, "toolCallExceptionConverter cannot be null");
@@ -126,6 +130,7 @@ public class XiaoZhiToolCallingManager implements ToolCallingManager, Applicatio
         this.toolCallbackResolver = toolCallbackResolver;
         this.toolExecutionExceptionProcessor = toolExecutionExceptionProcessor;
         this.toolCallActivity = toolCallActivity;
+        this.toolCallGuard = toolCallGuard;
     }
 
     @Override
@@ -468,6 +473,16 @@ public class XiaoZhiToolCallingManager implements ToolCallingManager, Applicatio
                 continue;
             }
 
+            // 次数与重复护栏：超配额、同参数重复都回一条工具结果让模型自己收尾，不抛异常、不中断流。
+            // 放在执行之前，避免拦下还白调一次外部接口。
+            String guardReject = toolCallGuard.rejectReason(toolContext.getContext(), toolName, toolInputArguments);
+            if (guardReject != null) {
+                log.info("工具调用被护栏拦下: tool={}, 轮次键={}", toolName,
+                        ToolCallActivityRegistry.keyOf(toolContext.getContext()));
+                toolResponses.add(new ToolResponseMessage.ToolResponse(toolCall.id(), toolName, guardReject));
+                continue;
+            }
+
             if (returnDirect == null) {
                 returnDirect = toolCallback.getToolMetadata().returnDirect();
             }
@@ -631,6 +646,8 @@ public class XiaoZhiToolCallingManager implements ToolCallingManager, Applicatio
 
         private ToolCallActivityRegistry toolCallActivity = new ToolCallActivityRegistry();
 
+        private ToolCallGuard toolCallGuard = new ToolCallGuard();
+
         private Builder() {
         }
 
@@ -655,9 +672,14 @@ public class XiaoZhiToolCallingManager implements ToolCallingManager, Applicatio
             return this;
         }
 
+        public XiaoZhiToolCallingManager.Builder toolCallGuard(ToolCallGuard toolCallGuard) {
+            this.toolCallGuard = toolCallGuard;
+            return this;
+        }
+
         public XiaoZhiToolCallingManager build() {
             return new XiaoZhiToolCallingManager(this.observationRegistry, this.toolCallbackResolver,
-                    this.toolExecutionExceptionProcessor, this.toolCallActivity);
+                    this.toolExecutionExceptionProcessor, this.toolCallActivity, this.toolCallGuard);
         }
 
     }

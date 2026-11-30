@@ -44,6 +44,12 @@ public class KnowledgeOriginalFiles {
      */
     private static final int MAX_FILE_NAME_BYTES = 180;
 
+    /** 私人文档子目录名，与 {@code KnowledgeDocBO.SCOPE_PRIVATE} 一致。 */
+    public static final String SCOPE_PRIVATE = "private";
+
+    /** 公共语料子目录名。 */
+    public static final String SCOPE_SHARED = "shared";
+
     /** 知识库原文档根目录（绝对路径）。 */
     private final Path root;
 
@@ -80,16 +86,45 @@ public class KnowledgeOriginalFiles {
      *                     后续无法重建索引 —— 是否让整次入库失败由调用方决定
      */
     public String save(String fileName, byte[] content, Long docId) throws IOException {
+        return save(fileName, content, docId, null);
+    }
+
+    /**
+     * 按可见范围分目录落盘：{@code <root>/private/<docId>-<名>} 或 {@code <root>/shared/<docId>-<名>}。
+     *
+     * <p><b>为什么要分目录</b>（2026-11-30 M1）：私人文档和公共语料混在同一个目录里，
+     * 导致三个后果 —— ①{@code .gitignore} 只能按文件名模式猜，私人件漏网进版本库；
+     * ②重建脚本遍历目录会把私人件当公共件重传；③人工备份分不清哪些能外发。
+     * 分目录后 {@code .gitignore} 只忽略 {@code private/} 一条即可。
+     *
+     * <p><b>零迁移</b>：老文件仍留在 root 下，{@link #resolve} 会回退查找，
+     * 已入库的 filePath 不需要改；只有新写入和 scope 变更才落到子目录。
+     *
+     * @param scope {@code private} / {@code shared}；传 null 或空则写 root（兼容老调用方与单测）
+     */
+    public String save(String fileName, byte[] content, Long docId, String scope) throws IOException {
         if (docId == null) {
             throw new IllegalArgumentException("落盘需要 docId");
         }
-        Files.createDirectories(root);
-        Path target = root.resolve(docId + "-" + safeFileName(fileName));
+        Path dir = scopeDir(scope);
+        Files.createDirectories(dir);
+        Path target = dir.resolve(docId + "-" + safeFileName(fileName));
         Files.write(target, content,
                 StandardOpenOption.CREATE, StandardOpenOption.TRUNCATE_EXISTING, StandardOpenOption.WRITE);
         // 统一用正斜杠：Windows 上 relativize 不含分隔符时本来就是纯文件名，
         // 但一旦路径有多层就会带反斜杠，写进库后再跨平台读会出问题
         return root.relativize(target).toString().replace('\\', '/');
+    }
+
+    /** scope → 子目录；未知/空 scope 落 root（保持老行为，不猜可见性）。 */
+    private Path scopeDir(String scope) {
+        if (SCOPE_PRIVATE.equals(scope)) {
+            return root.resolve(SCOPE_PRIVATE);
+        }
+        if (SCOPE_SHARED.equals(scope)) {
+            return root.resolve(SCOPE_SHARED);
+        }
+        return root;
     }
 
     /**
@@ -115,15 +150,37 @@ public class KnowledgeOriginalFiles {
     /**
      * 把账本里的 {@code filePath} 解析成绝对路径。
      *
-     * <p>兼容两种历史存法：新数据是相对 root 的路径，老数据可能是绝对路径。
+     * <p>兼容三种存法：绝对路径（老数据）、相对 root（分目录前的老数据）、相对 root 带 scope 子目录（新数据）。
      * 空/空白返回 {@code null}（表示这篇没有原文副本）。
+     *
+     * <p><b>回退查找</b>：按字面路径找不到文件时，再去 {@code private/}、{@code shared/} 和 root
+     * 各找一次同名文件。这样"文件被搬进子目录但账本没改"和"账本写了子目录但文件还在 root"
+     * 两种半迁移状态都能读到，不必先跑一次全量迁移脚本。
      */
     public Path resolve(String storedPath) {
         if (storedPath == null || storedPath.isBlank()) {
             return null;
         }
         Path path = Paths.get(storedPath);
-        return path.isAbsolute() ? path : root.resolve(path);
+        if (path.isAbsolute()) {
+            return path;
+        }
+        Path direct = root.resolve(path);
+        if (Files.exists(direct)) {
+            return direct;
+        }
+        String name = path.getFileName().toString();
+        for (Path candidate : new Path[]{
+                root.resolve(SCOPE_PRIVATE).resolve(name),
+                root.resolve(SCOPE_SHARED).resolve(name),
+                root.resolve(name)}) {
+            if (Files.exists(candidate)) {
+                log.debug("原文按回退路径命中: {} → {}", storedPath, candidate);
+                return candidate;
+            }
+        }
+        // 都不存在时返回字面路径：调用方（save/delete）需要它来做"写到哪/删哪"的判断
+        return direct;
     }
 
     /**
