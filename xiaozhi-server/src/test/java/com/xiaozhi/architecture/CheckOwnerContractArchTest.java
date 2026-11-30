@@ -61,6 +61,8 @@ class CheckOwnerContractArchTest {
     private static final Map<String, String> OWNERSHIP_SELF_CHECKED = Map.ofEntries(
         Map.entry("AuthRoleController#assignPermissions", "后台权限角色是全局资源，只按权限键"),
         Map.entry("AuthRoleController#getPermissionConfig", "后台权限角色是全局资源，只按权限键"),
+        Map.entry("ConfigController#updateVoice", "音色目录是全局资源，只按权限键（system:config:api:update）"),
+        Map.entry("ConfigController#deleteVoice", "音色目录是全局资源，只按权限键（system:config:api:delete）"),
         Map.entry("ConversationController#rename", "ConversationService.checkAccess"),
         Map.entry("RoleController#deleteMyRole", "MyRoleAppService.loadOwnedPrivateRole（先判公共后判归属）"),
         Map.entry("RoleController#updateMyRole", "MyRoleAppService.loadOwnedPrivateRole（先判公共后判归属）"),

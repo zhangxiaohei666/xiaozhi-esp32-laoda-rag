@@ -108,6 +108,16 @@ public class RoleServiceImpl implements RoleService {
     }
 
     @Override
+    public long countPrivate(Integer userId) {
+        if (userId == null) {
+            return 0L;
+        }
+        return roleMapper.selectCount(new LambdaQueryWrapper<RoleDO>()
+            .eq(RoleDO::getUserId, userId)
+            .eq(RoleDO::getIsOpen, "0"));
+    }
+
+    @Override
     public List<RoleBO> listPrivateBO(Integer userId) {
         if (userId == null) {
             return List.of();
@@ -164,6 +174,14 @@ public class RoleServiceImpl implements RoleService {
             return 0;
         }
         return roleMapper.selectCount(new LambdaQueryWrapper<RoleDO>().eq(RoleDO::getModelId, modelId));
+    }
+
+    @Override
+    public long countByVoiceName(String voiceName) {
+        if (voiceName == null || voiceName.isBlank()) {
+            return 0;
+        }
+        return roleMapper.selectCount(new LambdaQueryWrapper<RoleDO>().eq(RoleDO::getVoiceName, voiceName.trim()));
     }
 
     @Override

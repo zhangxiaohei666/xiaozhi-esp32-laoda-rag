@@ -21,6 +21,9 @@ public interface RoleService {
     /** 用户自建的私人角色（userId 归属、isOpen=0；含停用行，供"我的角色"页展示与恢复） */
     List<RoleBO> listPrivateBO(Integer userId);
 
+    /** 用户私人角色数量（userId 归属、isOpen=0），用于创建配额校验；口径与 {@link #listPrivateBO} 一致 */
+    long countPrivate(Integer userId);
+
     /** 同一用户下是否已有同名角色；excludeRoleId 用于改名时排除自己 */
     boolean existsRoleName(Integer userId, String roleName, Integer excludeRoleId);
 
@@ -41,6 +44,9 @@ public interface RoleService {
 
     /** 绑定了该模型配置的角色数，跨用户统计 */
     long countByModelId(Integer modelId);
+
+    /** 引用了该音色值的角色数，跨用户统计；删除音色前用它拦一下 */
+    long countByVoiceName(String voiceName);
 
     // ===================== 写操作（待迁移到 RoleAppService） =====================
 

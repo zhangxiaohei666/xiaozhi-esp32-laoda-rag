@@ -1,18 +1,17 @@
 package com.xiaozhi.config;
 
-import com.fasterxml.jackson.databind.ObjectMapper;
+import cn.dev33.satoken.stp.StpUtil;
 import com.xiaozhi.common.model.bo.ConfigBO;
 import com.xiaozhi.common.model.bo.RoleBO;
+import com.xiaozhi.common.model.bo.VoiceBO;
 import com.xiaozhi.common.model.resp.VoiceOptionsResp;
 import com.xiaozhi.config.service.ConfigService;
+import com.xiaozhi.config.service.VoiceService;
 import com.xiaozhi.role.service.RoleService;
-import jakarta.annotation.PostConstruct;
 import jakarta.annotation.Resource;
 import lombok.Data;
-import org.springframework.core.io.ClassPathResource;
 import org.springframework.stereotype.Service;
 
-import java.io.InputStream;
 import java.util.ArrayList;
 import java.util.Comparator;
 import java.util.LinkedHashMap;
@@ -20,11 +19,11 @@ import java.util.List;
 import java.util.Map;
 
 /**
- * 普通用户建角色时的音色白名单。
- * <p>
- * 白名单固定为 {@code voices/featured.json} 里的 10 个；是否可用再看 admin 有没有启用对应
- * provider 的 TTS 配置。Edge 不依赖配置，恒定可用。这样既能把复刻音色开放给用户，
- * 又不会因为开放注册把 admin 的云厂商额度无上限暴露出去。
+ * 角色可发音色。
+ *
+ * <p>音色目录来自 sys_voice（不再是 jar 内的 featured.json）：管理员新增/上下架/开放后立即生效。
+ * 是否可用还要看 admin 有没有启用对应 provider 的 TTS 配置；Edge 不依赖配置，恒定可用。
+ * 普通用户只看到 state=1 且 privateEnabled=1 的音色。
  */
 @Service
 public class VoiceOptionAppService {
@@ -47,27 +46,22 @@ public class VoiceOptionAppService {
     private RoleService roleService;
 
     @Resource
-    private ObjectMapper objectMapper;
+    private VoiceService voiceService;
 
-    private List<FeaturedVoice> featuredVoices = List.of();
-
-    @PostConstruct
-    void loadFeaturedVoices() {
-        try (InputStream in = new ClassPathResource("voices/featured.json").getInputStream()) {
-            FeaturedVoiceFile file = objectMapper.readValue(in, FeaturedVoiceFile.class);
-            featuredVoices = file.getVoices() == null ? List.of() : List.copyOf(file.getVoices());
-        } catch (Exception e) {
-            throw new IllegalStateException("音色白名单 voices/featured.json 加载失败", e);
-        }
-    }
+    @Resource
+    private VoicePolicyService voicePolicyService;
 
     /** 当前用户可见的音色；provider 没启用配置时该组整体消失 */
     public VoiceOptionsResp options() {
         List<ConfigBO> configs = configService.listBO(ADMIN_USER_ID, "tts", null, null, null, "1");
         Map<String, ConfigBO> providerConfig = pickProviderConfig(configs);
+        boolean admin = isAdmin();
+
+        // 管理员维护公共角色看全量上架音色；普通用户只看开放集合
+        List<VoiceBO> visible = admin ? voiceService.listAvailable() : voiceService.listPrivateEnabled();
 
         Map<String, VoiceOptionsResp.VoiceGroup> groups = new LinkedHashMap<>();
-        for (FeaturedVoice voice : featuredVoices) {
+        for (VoiceBO voice : visible) {
             Integer ttsId = resolveTtsId(voice.getProvider(), providerConfig);
             if (ttsId == null) {
                 continue;
@@ -80,39 +74,84 @@ public class VoiceOptionAppService {
                 return g;
             });
             VoiceOptionsResp.VoiceItem item = new VoiceOptionsResp.VoiceItem();
-            item.setValue(voice.getValue());
+            item.setValue(voice.getVoiceValue());
             item.setLabel(voice.getLabel());
             group.getVoices().add(item);
         }
 
-        RoleBO defaultRole = roleService.getPublicDefaultBO();
         VoiceOptionsResp resp = new VoiceOptionsResp();
         resp.setGroups(new ArrayList<>(groups.values()));
-        if (defaultRole != null) {
-            resp.setDefaultTtsId(defaultRole.getTtsId());
-            resp.setDefaultVoiceName(defaultRole.getVoiceName());
+        if (admin) {
+            RoleBO defaultRole = roleService.getPublicDefaultBO();
+            if (defaultRole != null) {
+                resp.setDefaultTtsId(defaultRole.getTtsId());
+                resp.setDefaultVoiceName(defaultRole.getVoiceName());
+            }
+        } else {
+            // 普通用户的默认音色必须来自开放集合，不能继承公共默认（那可能是阿里云付费音色）
+            String defaultVoice = voicePolicyService.defaultVoice();
+            VoiceBO match = visible.stream()
+                .filter(voice -> voice.getVoiceValue().equals(defaultVoice))
+                .findFirst()
+                .orElse(null);
+            resp.setDefaultVoiceName(defaultVoice);
+            resp.setDefaultTtsId(match == null ? null : resolveTtsId(match.getProvider(), providerConfig));
         }
         return resp;
     }
 
+    /** 完整音色目录（含未开放的、含已下架），供后台「音色管理」表格 */
+    public List<VoiceBO> catalog() {
+        return voiceService.listAll();
+    }
+
     /**
-     * 校验并返回白名单条目；不在清单、或所属 provider 当前不可用都会拒绝。
+     * 校验并返回目录条目；不在清单、已下架、或所属 provider 当前不可用都会拒绝。
      * 保存角色时只认这里的返回，不接受前端直接传 ttsId。
      */
     public FeaturedVoice requireAvailableVoice(String voiceName) {
         if (voiceName == null || voiceName.isBlank()) {
             throw new IllegalArgumentException("音色值不能为空");
         }
-        FeaturedVoice match = featuredVoices.stream()
-            .filter(voice -> voice.getValue().equals(voiceName.trim()))
-            .findFirst()
-            .orElseThrow(() -> new IllegalArgumentException("该音色不在可选清单内"));
+        VoiceBO match = voiceService.findByValue(voiceName);
+        if (match == null) {
+            throw new IllegalArgumentException("该音色不在可选清单内");
+        }
+        if (!VoiceBO.STATE_ENABLED.equals(match.getState())) {
+            throw new IllegalArgumentException("该音色已下架");
+        }
 
         List<ConfigBO> configs = configService.listBO(ADMIN_USER_ID, "tts", null, null, null, "1");
         if (resolveTtsId(match.getProvider(), pickProviderConfig(configs)) == null) {
             throw new IllegalArgumentException("该音色所属的语音服务当前未启用");
         }
-        return match;
+        return toFeatured(match);
+    }
+
+    /**
+     * 私人角色专用：既要音色在目录里且 provider 可用，还要管理员已把它开放给普通用户。
+     * 公共角色不走这里，管理员建公共角色仍可用全量上架目录。
+     */
+    public FeaturedVoice requirePrivateVoice(String voiceName) {
+        if (voiceName == null || voiceName.isBlank()) {
+            throw new IllegalArgumentException("音色值不能为空");
+        }
+        VoiceBO match = voiceService.findByValue(voiceName);
+        if (match == null) {
+            throw new IllegalArgumentException("该音色不在可选清单内");
+        }
+        if (!VoiceBO.STATE_ENABLED.equals(match.getState())) {
+            throw new IllegalArgumentException("该音色已下架");
+        }
+        if (!Boolean.TRUE.equals(match.getPrivateEnabled())) {
+            throw new IllegalArgumentException("该音色暂未开放给私人角色");
+        }
+
+        List<ConfigBO> configs = configService.listBO(ADMIN_USER_ID, "tts", null, null, null, "1");
+        if (resolveTtsId(match.getProvider(), pickProviderConfig(configs)) == null) {
+            throw new IllegalArgumentException("该音色所属的语音服务当前未启用");
+        }
+        return toFeatured(match);
     }
 
     /** 白名单 provider 当前实际使用的 ttsId；Edge 为 -1，provider 不可用时 null */
@@ -141,15 +180,24 @@ public class VoiceOptionAppService {
         return picked;
     }
 
+    private static FeaturedVoice toFeatured(VoiceBO voice) {
+        FeaturedVoice item = new FeaturedVoice();
+        item.setProvider(voice.getProvider());
+        item.setValue(voice.getVoiceValue());
+        item.setLabel(voice.getLabel());
+        return item;
+    }
+
+    /** 单测可覆盖；生产走 Sa-Token 角色判断 */
+    boolean isAdmin() {
+        return StpUtil.hasRole("admin");
+    }
+
+    /** 保留这个形状给 MyRoleAppService / 既有单测用，内部数据已经来自 sys_voice */
     @Data
     public static class FeaturedVoice {
         private String provider;
         private String value;
         private String label;
-    }
-
-    @Data
-    public static class FeaturedVoiceFile {
-        private List<FeaturedVoice> voices;
     }
 }

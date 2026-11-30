@@ -1,6 +1,13 @@
 import { http } from './request'
 import api from './api'
-import type { Config, ConfigQueryParams } from '@/types/config'
+import type {
+  Config,
+  ConfigQueryParams,
+  VoiceCreatePayload,
+  VoicePolicy,
+  VoicePolicyItem,
+  VoiceUpdatePayload,
+} from '@/types/config'
 import type { PlatformConfig } from '@/types/agent'
 import type { VoiceOptions } from '@/types/role'
 
@@ -48,6 +55,48 @@ export function testConfig(data: Partial<Config>) {
  */
 export function getVoiceOptions() {
   return http.get<VoiceOptions>(api.config.voiceOptions)
+}
+
+/**
+ * 管理员：私人角色可发音色策略（完整目录 + 当前开放集合 + 默认音色）
+ */
+export function getVoicePolicy() {
+  return http.get<VoicePolicy>(api.config.voicePolicy)
+}
+
+/**
+ * 管理员：保存私人角色可发音色策略
+ */
+export function updateVoicePolicy(data: Pick<VoicePolicy, 'privateEnabled' | 'privateDefault'>) {
+  return http.put<VoicePolicy>(api.config.voicePolicy, data)
+}
+
+/**
+ * 管理员：完整音色目录（含已下架、含未开放）
+ */
+export function getVoices() {
+  return http.get<VoicePolicyItem[]>(api.config.voices)
+}
+
+/**
+ * 管理员：新增音色
+ */
+export function createVoice(data: VoiceCreatePayload) {
+  return http.post<VoicePolicyItem>(api.config.voices, data)
+}
+
+/**
+ * 管理员：编辑音色（provider / voiceValue 不可改）
+ */
+export function updateVoice(voiceId: number, data: VoiceUpdatePayload) {
+  return http.put<VoicePolicyItem>(api.config.voice(voiceId), data)
+}
+
+/**
+ * 管理员：删除音色；被角色引用的会被后端拒绝，提示改用下架
+ */
+export function deleteVoice(voiceId: number) {
+  return http.delete(api.config.voice(voiceId))
 }
 
 /**

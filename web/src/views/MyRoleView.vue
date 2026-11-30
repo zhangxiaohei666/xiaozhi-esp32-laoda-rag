@@ -5,8 +5,15 @@
         <div class="hero-text">
           <h2 class="hero-title">{{ t('myRole.title') }}</h2>
           <p class="hero-desc">{{ t('myRole.subtitle') }}</p>
+          <p v-if="atLimit" class="hero-desc limit-hint">{{ t('myRole.limitReached') }}</p>
         </div>
-        <a-button type="primary" size="large" class="create-button" @click="openCreate">
+        <a-button
+          type="primary"
+          size="large"
+          class="create-button"
+          :disabled="atLimit"
+          @click="openCreate"
+        >
           <template #icon><PlusOutlined /></template>
           {{ t('myRole.create') }}
         </a-button>
@@ -140,6 +147,10 @@ const legacyVoiceHint = ref(false)
 const formRef = ref<FormInstance>()
 const voiceOptions = ref<VoiceOptions>({ groups: [] })
 
+/** 与后端 MyRoleAppService.MAX_PRIVATE_ROLES 保持一致；只用于禁用按钮，真正拦截仍在后端 */
+const MAX_PRIVATE_ROLES = 5
+const atLimit = computed(() => roles.value.length >= MAX_PRIVATE_ROLES)
+
 const formData = reactive<MyRoleFormData>({
   roleName: '',
   roleDesc: '',
@@ -204,6 +215,10 @@ function resetForm() {
 }
 
 function openCreate() {
+  if (atLimit.value) {
+    message.warning(t('myRole.limitReached'))
+    return
+  }
   resetForm()
   modalVisible.value = true
 }

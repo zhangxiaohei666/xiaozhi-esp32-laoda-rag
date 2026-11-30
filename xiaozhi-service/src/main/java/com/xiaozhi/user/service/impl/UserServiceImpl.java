@@ -69,6 +69,14 @@ public class UserServiceImpl implements UserService {
     }
 
     @Override
+    public void lockById(Integer userId) {
+        if (userId == null) {
+            return;
+        }
+        userMapper.lockById(userId);
+    }
+
+    @Override
     public boolean isAdmin(Integer userId) {
         if (userId == null) {
             return false;

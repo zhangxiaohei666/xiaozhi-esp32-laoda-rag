@@ -1,10 +1,11 @@
 package com.xiaozhi.config;
 
-import com.fasterxml.jackson.databind.ObjectMapper;
 import com.xiaozhi.common.model.bo.ConfigBO;
 import com.xiaozhi.common.model.bo.RoleBO;
+import com.xiaozhi.common.model.bo.VoiceBO;
 import com.xiaozhi.common.model.resp.VoiceOptionsResp;
 import com.xiaozhi.config.service.ConfigService;
+import com.xiaozhi.config.service.VoiceService;
 import com.xiaozhi.role.service.RoleService;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
@@ -17,8 +18,8 @@ import java.util.List;
 
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
-import static org.mockito.ArgumentMatchers.any;
-import static org.mockito.ArgumentMatchers.eq;
+import static org.mockito.Mockito.doReturn;
+import static org.mockito.Mockito.spy;
 import static org.mockito.Mockito.when;
 
 @ExtendWith(MockitoExtension.class)
@@ -30,19 +31,27 @@ class VoiceOptionAppServiceTest {
     @Mock
     private RoleService roleService;
 
+    @Mock
+    private VoiceService voiceService;
+
+    @Mock
+    private VoicePolicyService voicePolicyService;
+
     private VoiceOptionAppService service;
 
     @BeforeEach
     void setUp() {
-        service = new VoiceOptionAppService();
+        service = spy(new VoiceOptionAppService());
         ReflectionTestUtils.setField(service, "configService", configService);
         ReflectionTestUtils.setField(service, "roleService", roleService);
-        ReflectionTestUtils.setField(service, "objectMapper", new ObjectMapper());
-        service.loadFeaturedVoices();
+        ReflectionTestUtils.setField(service, "voiceService", voiceService);
+        ReflectionTestUtils.setField(service, "voicePolicyService", voicePolicyService);
     }
 
     @Test
-    void returnsTenFeaturedVoicesWhenBothProvidersAreEnabled() {
+    void adminSeesTenAvailableVoicesWhenBothProvidersAreEnabled() {
+        doReturn(true).when(service).isAdmin();
+        when(voiceService.listAvailable()).thenReturn(catalog());
         when(configService.listBO(1, "tts", null, null, null, "1"))
             .thenReturn(List.of(ttsConfig(4, "aliyun")));
         when(roleService.getPublicDefaultBO()).thenReturn(publicDefaultRole());
@@ -63,7 +72,27 @@ class VoiceOptionAppServiceTest {
     }
 
     @Test
+    void normalUserSeesOnlyVoicesOpenedToPrivateRoles() {
+        doReturn(false).when(service).isAdmin();
+        when(voiceService.listPrivateEnabled()).thenReturn(catalog().stream()
+            .filter(VoiceBO::getPrivateEnabled)
+            .toList());
+        when(configService.listBO(1, "tts", null, null, null, "1")).thenReturn(List.of());
+        when(voicePolicyService.defaultVoice()).thenReturn("zh-CN-XiaoxiaoNeural");
+
+        VoiceOptionsResp resp = service.options();
+
+        assertThat(resp.getGroups()).hasSize(1);
+        assertThat(resp.getGroups().get(0).getProvider()).isEqualTo("edge");
+        assertThat(resp.getGroups().get(0).getVoices()).hasSize(3);
+        assertThat(resp.getDefaultVoiceName()).isEqualTo("zh-CN-XiaoxiaoNeural");
+        assertThat(resp.getDefaultTtsId()).isEqualTo(-1);
+    }
+
+    @Test
     void hidesProviderVoicesWhenNoEnabledTtsConfigExists() {
+        doReturn(true).when(service).isAdmin();
+        when(voiceService.listAvailable()).thenReturn(catalog());
         when(configService.listBO(1, "tts", null, null, null, "1")).thenReturn(List.of());
         when(roleService.getPublicDefaultBO()).thenReturn(null);
 
@@ -75,7 +104,9 @@ class VoiceOptionAppServiceTest {
     }
 
     @Test
-    void rejectsVoiceOutsideTheFeaturedList() {
+    void rejectsVoiceOutsideTheCatalog() {
+        when(voiceService.findByValue("not-a-voice")).thenReturn(null);
+
         assertThatThrownBy(() -> service.requireAvailableVoice("not-a-voice"))
             .isInstanceOf(IllegalArgumentException.class)
             .hasMessageContaining("不在可选清单");
@@ -83,12 +114,38 @@ class VoiceOptionAppServiceTest {
 
     @Test
     void rejectsAliyunVoiceWhenProviderHasNoEnabledConfig() {
-        when(configService.listBO(eq(1), eq("tts"), any(), any(), any(), eq("1")))
-            .thenReturn(List.of());
+        when(voiceService.findByValue("longxiaochun_v2"))
+            .thenReturn(voice("aliyun", "longxiaochun_v2", "龙小淳", false));
+        when(configService.listBO(1, "tts", null, null, null, "1")).thenReturn(List.of());
 
         assertThatThrownBy(() -> service.requireAvailableVoice("longxiaochun_v2"))
             .isInstanceOf(IllegalArgumentException.class)
             .hasMessageContaining("未启用");
+    }
+
+    private static List<VoiceBO> catalog() {
+        return List.of(
+            voice("aliyun", "cosyvoice-v2:laoda", "牢大", false),
+            voice("aliyun", "cosyvoice-v3-flash:xuefeng", "雪峰", false),
+            voice("edge", "zh-CN-XiaoxiaoNeural", "晓晓", true),
+            voice("edge", "zh-CN-YunxiNeural", "云希", true),
+            voice("edge", "zh-CN-XiaoyiNeural", "晓伊", true),
+            voice("aliyun", "longxiaochun_v2", "龙小淳", false),
+            voice("aliyun", "longxiu_v2", "龙修", false),
+            voice("aliyun", "qwen3-tts-instruct-flash-realtime:Cherry", "Cherry", false),
+            voice("aliyun", "qwen3-tts-flash-realtime:Ethan", "Ethan", false),
+            voice("aliyun", "qwen3-tts-instruct-flash-realtime:Serena", "Serena", false)
+        );
+    }
+
+    private static VoiceBO voice(String provider, String value, String label, boolean privateEnabled) {
+        VoiceBO voice = new VoiceBO();
+        voice.setProvider(provider);
+        voice.setVoiceValue(value);
+        voice.setLabel(label);
+        voice.setState(VoiceBO.STATE_ENABLED);
+        voice.setPrivateEnabled(privateEnabled);
+        return voice;
     }
 
     private static ConfigBO ttsConfig(int configId, String provider) {

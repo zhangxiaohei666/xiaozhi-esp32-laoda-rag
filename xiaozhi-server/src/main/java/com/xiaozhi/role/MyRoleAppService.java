@@ -6,6 +6,7 @@ import com.xiaozhi.common.model.bo.RoleBO;
 import com.xiaozhi.common.model.req.MyRoleReq;
 import com.xiaozhi.common.model.resp.RoleResp;
 import com.xiaozhi.config.VoiceOptionAppService;
+import com.xiaozhi.config.VoicePolicyService;
 import com.xiaozhi.role.convert.RoleConvert;
 import com.xiaozhi.role.domain.Role;
 import com.xiaozhi.role.domain.repository.RoleRepository;
@@ -13,6 +14,7 @@ import com.xiaozhi.role.domain.vo.AudioConfig;
 import com.xiaozhi.role.domain.vo.LlmConfig;
 import com.xiaozhi.role.domain.vo.VoiceConfig;
 import com.xiaozhi.role.service.RoleService;
+import com.xiaozhi.user.service.UserService;
 import jakarta.annotation.Resource;
 import org.springframework.stereotype.Service;
 import org.springframework.transaction.annotation.Transactional;
@@ -32,6 +34,9 @@ public class MyRoleAppService {
     private static final int ADMIN_USER_ID = 1;
     private static final String OPEN = "1";
 
+    /** 每个普通用户最多几个私人角色。公共角色不占名额，管理员也不受此限 */
+    static final int MAX_PRIVATE_ROLES = 5;
+
     @Resource
     private RoleService roleService;
 
@@ -43,6 +48,12 @@ public class MyRoleAppService {
 
     @Resource
     private VoiceOptionAppService voiceOptionAppService;
+
+    @Resource
+    private VoicePolicyService voicePolicyService;
+
+    @Resource
+    private UserService userService;
 
     @Resource
     private RoleAppService roleAppService;
@@ -59,10 +70,18 @@ public class MyRoleAppService {
         if (base == null) {
             throw new IllegalStateException("系统尚未配置可用的公共角色，请联系管理员");
         }
+
+        // 配额校验必须与插入在同一事务里：先锁用户行，再计数，再插入。
+        // 只 count 不锁的话，两个并发请求会同时看到 4 个，最终建出 6 个。
+        userService.lockById(userId);
+        if (roleService.countPrivate(userId) >= MAX_PRIVATE_ROLES) {
+            throw new IllegalArgumentException("私人角色最多 " + MAX_PRIVATE_ROLES + " 个，请先删除不用的角色");
+        }
+
         String roleName = normalizeName(req.getRoleName());
         requireNameAvailable(userId, roleName, null);
 
-        VoiceSelection voice = resolveVoice(req.getVoiceName(), base);
+        VoiceSelection voice = resolveVoice(req.getVoiceName());
         Role role = Role.newRole(userId, roleName, req.getRoleDesc(), null,
             new LlmConfig(base.getModelId(), base.getTemperature(), base.getTopP()),
             new VoiceConfig(voice.ttsId(), base.getSttId(), voice.voiceName(),
@@ -83,11 +102,7 @@ public class MyRoleAppService {
 
         VoiceConfig voicePatch = null;
         if (req.getVoiceName() != null) {
-            RoleBO base = roleService.getPublicDefaultBO();
-            if (base == null) {
-                throw new IllegalStateException("系统尚未配置可用的公共角色，请联系管理员");
-            }
-            VoiceSelection voice = resolveVoice(req.getVoiceName(), base);
+            VoiceSelection voice = resolveVoice(req.getVoiceName());
             voicePatch = new VoiceConfig(voice.ttsId(), null, voice.voiceName(), null, null, null);
         }
         role.update(roleName, req.getRoleDesc(), null, null, voicePatch, null, null, null);
@@ -132,12 +147,24 @@ public class MyRoleAppService {
         }
     }
 
-    /** 音色为空表示跟随公共默认；非空必须在白名单且 provider 当前可用 */
-    private VoiceSelection resolveVoice(String voiceName, RoleBO base) {
+    /**
+     * 音色为空表示使用管理员配置的「新私人角色默认音色」；非空必须在开放集合且 provider 当前可用。
+     *
+     * <p>注意：默认音色<b>不能</b>再继承公共默认角色 —— 那可能是阿里云付费音色，
+     * 会绕过管理员在「音色开放策略」里关掉的开关。
+     */
+    private VoiceSelection resolveVoice(String voiceName) {
         if (voiceName == null || voiceName.isBlank()) {
-            return new VoiceSelection(base.getTtsId(), base.getVoiceName());
+            String defaultVoice = voicePolicyService.defaultVoice();
+            VoiceOptionAppService.FeaturedVoice voice =
+                voiceOptionAppService.requireAvailableVoice(defaultVoice);
+            Integer ttsId = voiceOptionAppService.ttsIdOfProvider(voice.getProvider());
+            if (ttsId == null) {
+                throw new IllegalStateException("默认音色所属的语音服务当前未启用，请联系管理员");
+            }
+            return new VoiceSelection(ttsId, voice.getValue());
         }
-        VoiceOptionAppService.FeaturedVoice voice = voiceOptionAppService.requireAvailableVoice(voiceName);
+        VoiceOptionAppService.FeaturedVoice voice = voiceOptionAppService.requirePrivateVoice(voiceName);
         Integer ttsId = voiceOptionAppService.ttsIdOfProvider(voice.getProvider());
         if (ttsId == null) {
             throw new IllegalStateException("该音色所属的语音服务当前未启用");

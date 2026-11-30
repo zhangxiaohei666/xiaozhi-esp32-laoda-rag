@@ -38,6 +38,9 @@ export default {
     root: '/config',
     test: '/config/test',
     voiceOptions: '/config/voice-options',
+    voicePolicy: '/config/tts/voice-policy',
+    voices: '/config/tts/voices',
+    voice: (voiceId: number) => `/config/tts/voices/${voiceId}`,
   },
   mcpTool: {
     toggleRoleTool: '/mcpTool/role',         // PATCH /mcpTool/role/{roleId}/tools

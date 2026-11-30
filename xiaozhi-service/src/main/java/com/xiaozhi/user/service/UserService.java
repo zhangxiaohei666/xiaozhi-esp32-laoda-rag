@@ -11,6 +11,14 @@ public interface UserService {
 
     UserBO getBO(Integer userId);
 
+    /**
+     * 在事务内锁住用户行（{@code SELECT ... FOR UPDATE}），用于「按用户串行」的配额校验。
+     *
+     * <p>必须在已有事务里调用，否则行锁随语句结束立即释放，起不到串行作用。
+     * 目前用于私人角色数量上限：先锁用户行，再 count，再插入，避免并发建出第 6 个。
+     */
+    void lockById(Integer userId);
+
     /** 管理员只有这一种定义：sys_user.isAdmin，与 userId 是几无关 */
     boolean isAdmin(Integer userId);
 

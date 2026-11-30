@@ -5,10 +5,12 @@ import com.xiaozhi.common.model.bo.RoleBO;
 import com.xiaozhi.common.model.req.MyRoleReq;
 import com.xiaozhi.common.model.resp.RoleResp;
 import com.xiaozhi.config.VoiceOptionAppService;
+import com.xiaozhi.config.VoicePolicyService;
 import com.xiaozhi.role.convert.RoleConvert;
 import com.xiaozhi.role.domain.Role;
 import com.xiaozhi.role.domain.repository.RoleRepository;
 import com.xiaozhi.role.service.RoleService;
+import com.xiaozhi.user.service.UserService;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.extension.ExtendWith;
@@ -46,7 +48,13 @@ class MyRoleAppServiceTest {
     private VoiceOptionAppService voiceOptionAppService;
 
     @Mock
+    private VoicePolicyService voicePolicyService;
+
+    @Mock
     private RoleAppService roleAppService;
+
+    @Mock
+    private UserService userService;
 
     private final RoleConvert roleConvert = Mappers.getMapper(RoleConvert.class);
 
@@ -59,12 +67,18 @@ class MyRoleAppServiceTest {
         ReflectionTestUtils.setField(myRoleAppService, "roleRepository", roleRepository);
         ReflectionTestUtils.setField(myRoleAppService, "roleConvert", roleConvert);
         ReflectionTestUtils.setField(myRoleAppService, "voiceOptionAppService", voiceOptionAppService);
+        ReflectionTestUtils.setField(myRoleAppService, "voicePolicyService", voicePolicyService);
         ReflectionTestUtils.setField(myRoleAppService, "roleAppService", roleAppService);
+        ReflectionTestUtils.setField(myRoleAppService, "userService", userService);
     }
 
     @Test
-    void createInheritsEngineSettingsFromPublicDefaultRole() {
+    void createInheritsEngineSettingsButUsesPolicyDefaultVoice() {
         when(roleService.getPublicDefaultBO()).thenReturn(publicDefaultRole());
+        when(voicePolicyService.defaultVoice()).thenReturn("zh-CN-XiaoxiaoNeural");
+        when(voiceOptionAppService.requireAvailableVoice("zh-CN-XiaoxiaoNeural"))
+            .thenReturn(featured("edge", "zh-CN-XiaoxiaoNeural"));
+        when(voiceOptionAppService.ttsIdOfProvider("edge")).thenReturn(-1);
         assignIdOnSave();
 
         MyRoleReq req = new MyRoleReq();
@@ -78,8 +92,9 @@ class MyRoleAppServiceTest {
         assertThat(resp.getModelId()).isEqualTo(8);
         assertThat(resp.getTemperature()).isEqualTo(0.3);
         assertThat(resp.getTopP()).isEqualTo(0.8);
-        assertThat(resp.getTtsId()).isEqualTo(4);
-        assertThat(resp.getVoiceName()).isEqualTo("cosyvoice-v2:laoda");
+        // 引擎参数继承公共默认，但音色必须取「开放集合里的默认」，不能继承牢大（阿里云付费）
+        assertThat(resp.getTtsId()).isNull();
+        assertThat(resp.getVoiceName()).isEqualTo("zh-CN-XiaoxiaoNeural");
         assertThat(resp.getSttId()).isEqualTo(6);
         assertThat(resp.getVadSilenceMs()).isEqualTo(700);
         assertThat(resp.getIsOpen()).isEqualTo("0");
@@ -89,23 +104,40 @@ class MyRoleAppServiceTest {
     }
 
     @Test
-    void createUsesWhitelistedVoiceAndServerResolvedTtsId() {
+    void createUsesEnabledPrivateVoiceAndServerResolvedTtsId() {
         when(roleService.getPublicDefaultBO()).thenReturn(publicDefaultRole());
-        VoiceOptionAppService.FeaturedVoice voice = featured("aliyun", "longxiaochun_v2");
-        when(voiceOptionAppService.requireAvailableVoice("longxiaochun_v2")).thenReturn(voice);
-        when(voiceOptionAppService.ttsIdOfProvider("aliyun")).thenReturn(4);
+        VoiceOptionAppService.FeaturedVoice voice = featured("edge", "zh-CN-YunxiNeural");
+        when(voiceOptionAppService.requirePrivateVoice("zh-CN-YunxiNeural")).thenReturn(voice);
+        when(voiceOptionAppService.ttsIdOfProvider("edge")).thenReturn(-1);
         assignIdOnSave();
+
+        MyRoleReq req = new MyRoleReq();
+        req.setRoleName("小助手");
+        req.setVoiceName("zh-CN-YunxiNeural");
+
+        RoleResp resp = myRoleAppService.create(req, USER_ID);
+
+        assertThat(resp.getVoiceName()).isEqualTo("zh-CN-YunxiNeural");
+        // Edge 的 ttsId=-1 在出参里按约定读作 null
+        assertThat(resp.getTtsId()).isNull();
+        // 前端只传音色值，configId 必须由服务端白名单解析
+        verify(voiceOptionAppService).ttsIdOfProvider("edge");
+    }
+
+    @Test
+    void createRejectsVoiceNotOpenToPrivateRoles() {
+        when(roleService.getPublicDefaultBO()).thenReturn(publicDefaultRole());
+        when(voiceOptionAppService.requirePrivateVoice("longxiaochun_v2"))
+            .thenThrow(new IllegalArgumentException("该音色暂未开放给私人角色"));
 
         MyRoleReq req = new MyRoleReq();
         req.setRoleName("小助手");
         req.setVoiceName("longxiaochun_v2");
 
-        RoleResp resp = myRoleAppService.create(req, USER_ID);
-
-        assertThat(resp.getVoiceName()).isEqualTo("longxiaochun_v2");
-        assertThat(resp.getTtsId()).isEqualTo(4);
-        // 前端只传音色值，configId 必须由服务端白名单解析
-        verify(voiceOptionAppService).ttsIdOfProvider("aliyun");
+        assertThatThrownBy(() -> myRoleAppService.create(req, USER_ID))
+            .isInstanceOf(IllegalArgumentException.class)
+            .hasMessageContaining("未开放");
+        verify(roleRepository, never()).save(any());
     }
 
     @Test
@@ -133,6 +165,21 @@ class MyRoleAppServiceTest {
         assertThatThrownBy(() -> myRoleAppService.create(req, USER_ID))
             .isInstanceOf(IllegalArgumentException.class)
             .hasMessageContaining("同名");
+    }
+
+    @Test
+    void createRejectsSixthPrivateRole() {
+        when(roleService.getPublicDefaultBO()).thenReturn(publicDefaultRole());
+        when(roleService.countPrivate(USER_ID)).thenReturn(5L);
+
+        MyRoleReq req = new MyRoleReq();
+        req.setRoleName("第六个");
+
+        assertThatThrownBy(() -> myRoleAppService.create(req, USER_ID))
+            .isInstanceOf(IllegalArgumentException.class)
+            .hasMessageContaining("最多 5 个");
+        verify(userService).lockById(USER_ID);
+        verify(roleRepository, never()).save(any());
     }
 
     @Test
@@ -164,8 +211,7 @@ class MyRoleAppServiceTest {
     void updateOnlyTouchesNamePromptAndVoice() {
         Role role = ownedRole(USER_ID, false);
         when(roleRepository.findById(ROLE_ID)).thenReturn(Optional.of(role));
-        when(roleService.getPublicDefaultBO()).thenReturn(publicDefaultRole());
-        when(voiceOptionAppService.requireAvailableVoice("zh-CN-YunxiNeural"))
+        when(voiceOptionAppService.requirePrivateVoice("zh-CN-YunxiNeural"))
             .thenReturn(featured("edge", "zh-CN-YunxiNeural"));
         when(voiceOptionAppService.ttsIdOfProvider("edge")).thenReturn(-1);
 

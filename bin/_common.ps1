@@ -143,6 +143,15 @@ function Invoke-Build {
         return
     }
 
+    # 2026-11-29：jar 已在前台打包时跳过编译。
+    # 原因：经 WMI 脱离作业对象启动时，mvn clean install 在非交互控制台会被 CTRL+C 打断
+    # （实测两次都停在「编译所有模块...」，日志尾部是 ^C^C，jar 仍是上一轮的）。
+    # 用法：先在交互终端 mvn -B -DskipTests install，再 set XIAOZHI_SKIP_BUILD=true 后启动。
+    if ($env:XIAOZHI_SKIP_BUILD -eq 'true') {
+        Write-XzInfo '跳过编译（XIAOZHI_SKIP_BUILD=true，使用 target 里已有的 jar）'
+        return
+    }
+
     $pom = Join-Path $RootDir 'pom.xml'
     if ($Target -eq 'all') {
         Write-XzInfo '编译所有模块...'

@@ -103,3 +103,51 @@ export interface LLMFactory {
   rank?: string
   status?: string
 }
+
+/**
+ * 音色目录项（管理员后台）
+ */
+export interface VoicePolicyItem {
+  voiceId: number
+  provider: string
+  value: string
+  label: string
+  language: string
+  voiceType: string
+  costType: string
+  state: string
+  privateEnabled: boolean
+  privateDefault: boolean
+  sort: number
+  remark?: string
+  createTime?: string
+  updateTime?: string
+}
+
+export interface VoicePolicy {
+  privateEnabled: string[]
+  privateDefault: string
+  voices: VoicePolicyItem[]
+}
+
+export interface VoiceCreatePayload {
+  provider: string
+  voiceValue: string
+  label: string
+  language?: string
+  voiceType?: string
+  costType?: string
+  sort?: number
+  remark?: string
+}
+
+export interface VoiceUpdatePayload {
+  label?: string
+  language?: string
+  voiceType?: string
+  costType?: string
+  state?: string
+  privateEnabled?: string
+  sort?: number
+  remark?: string
+}
