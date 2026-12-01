@@ -381,11 +381,23 @@ const defaultBaseId = computed<number | undefined>(() => {
   return own[0]?.id
 })
 
+/**
+ * 下拉选项带上「归属 + 切块方式」标注。
+ *
+ * 切法不是在这里选的，是库自身的配置（`sys_knowledge_base.chunkMethod`）：
+ * 文档落进哪个库，就按那个库的方法切。把方法标在选项里，是为了让人一眼确认
+ * 「传进去会怎么切」，不用再去别处查库配置。
+ * `chunkMethod` 正常不会为空（表默认 AUTO），这里仍兜一层，避免显示成空括号。
+ */
 const uploadBaseOptions = computed(() =>
-  writableBases.value.map((b) => ({
-    value: b.id,
-    label: b.scope === 'shared' ? `${b.name}${t('knowledge.baseSharedSuffix')}` : b.name,
-  })),
+  writableBases.value.map((b) => {
+    const method = b.chunkMethod || 'AUTO'
+    const suffix = t(
+      b.scope === 'shared' ? 'knowledge.baseOptionShared' : 'knowledge.baseOptionPrivate',
+      { method },
+    )
+    return { value: b.id, label: `${b.name}${suffix}` }
+  }),
 )
 
 const uploadBaseTip = computed(() => {
