@@ -11,6 +11,9 @@ import java.nio.file.Files;
 import java.nio.file.Path;
 import java.nio.file.Paths;
 import java.nio.file.StandardOpenOption;
+import java.util.ArrayList;
+import java.util.List;
+import java.util.stream.Stream;
 
 /**
  * 知识库<b>原文</b>的存储：只管"字节 ↔ 磁盘文件"，不认识上传流程、不认识账本、不认识向量库。
@@ -49,6 +52,22 @@ public class KnowledgeOriginalFiles {
 
     /** 公共语料子目录名。 */
     public static final String SCOPE_SHARED = "shared";
+
+    /**
+     * 按库分目录的前缀（2026-12-01 起的主布局）：{@code kb-<库 id>/}。
+     *
+     * <p>从 {@code private/}、{@code shared/} 两级改成按库分目录的原因：
+     * 私有资料不是"一批"，而是"每个人的若干批"，两个抽屉装不下；
+     * 而且重建脚本按目录遍历时，能一眼看清每份文件属于哪个库。
+     *
+     * <p><b>老目录不迁移</b>：{@link #resolve} 会回退查找，存量文件的 filePath 不用改。
+     */
+    public static final String KB_DIR_PREFIX = "kb-";
+
+    /** 库 id → 子目录名。 */
+    public static String kbDir(Long kbId) {
+        return KB_DIR_PREFIX + kbId;
+    }
 
     /** 知识库原文档根目录（绝对路径）。 */
     private final Path root;
@@ -90,6 +109,32 @@ public class KnowledgeOriginalFiles {
     }
 
     /**
+     * 按<b>库</b>分目录落盘：{@code <root>/kb-<kbId>/<docId>-<名>}（2026-12-01 起的主路径）。
+     *
+     * <p>与老的按 {@code private/}、{@code shared/} 两级分目录相比，区别只在目录名：
+     * 文件名规则、覆盖语义、返回值格式完全一致，所以调用方换一行就行。
+     *
+     * <p>换库（本期不做）会让新旧路径不同，调用方按 {@code previousPath != storedPath}
+     * 删旧副本即可，和以前处理 scope 变更的方式一样。
+     *
+     * @param kbId 库 id；为空时退化成写 root（兼容老调用方与单测）
+     */
+    public String saveInKb(String fileName, byte[] content, Long docId, Long kbId) throws IOException {
+        if (docId == null) {
+            throw new IllegalArgumentException("落盘需要 docId");
+        }
+        if (kbId == null) {
+            return save(fileName, content, docId, (String) null);
+        }
+        Path dir = root.resolve(kbDir(kbId));
+        Files.createDirectories(dir);
+        Path target = dir.resolve(docId + "-" + safeFileName(fileName));
+        Files.write(target, content,
+                StandardOpenOption.CREATE, StandardOpenOption.TRUNCATE_EXISTING, StandardOpenOption.WRITE);
+        return root.relativize(target).toString().replace('\\', '/');
+    }
+
+    /**
      * 按可见范围分目录落盘：{@code <root>/private/<docId>-<名>} 或 {@code <root>/shared/<docId>-<名>}。
      *
      * <p><b>为什么要分目录</b>（2026-11-30 M1）：私人文档和公共语料混在同一个目录里，
@@ -106,8 +151,7 @@ public class KnowledgeOriginalFiles {
         if (docId == null) {
             throw new IllegalArgumentException("落盘需要 docId");
         }
-        Path dir = scopeDir(scope);
-        Files.createDirectories(dir);
+        Path dir = scopeDir(scope);        Files.createDirectories(dir);
         Path target = dir.resolve(docId + "-" + safeFileName(fileName));
         Files.write(target, content,
                 StandardOpenOption.CREATE, StandardOpenOption.TRUNCATE_EXISTING, StandardOpenOption.WRITE);
@@ -170,10 +214,8 @@ public class KnowledgeOriginalFiles {
             return direct;
         }
         String name = path.getFileName().toString();
-        for (Path candidate : new Path[]{
-                root.resolve(SCOPE_PRIVATE).resolve(name),
-                root.resolve(SCOPE_SHARED).resolve(name),
-                root.resolve(name)}) {
+        for (Path dir : fallbackDirs()) {
+            Path candidate = dir.resolve(name);
             if (Files.exists(candidate)) {
                 log.debug("原文按回退路径命中: {} → {}", storedPath, candidate);
                 return candidate;
@@ -181,6 +223,32 @@ public class KnowledgeOriginalFiles {
         }
         // 都不存在时返回字面路径：调用方（save/delete）需要它来做"写到哪/删哪"的判断
         return direct;
+    }
+
+    /**
+     * 回退查找的候选目录，按优先级：{@code private/} → {@code shared/} → root → 各 {@code kb-*}。
+     *
+     * <p>为什么 kb-* 放最后：存量文件都在前三处，新文件按库分目录。
+     * 文件名带 {@code docId} 前缀、全局唯一，所以同一个文件不可能在多个目录下都命中，
+     * 顺序只是为了让老数据少走几次 {@code Files.exists}。
+     *
+     * <p>目录枚举失败（root 还没建、权限不足）只记 debug：回退查找本来就是尽力而为，
+     * 找不到时上层会当作"这篇没有原文副本"。
+     */
+    private List<Path> fallbackDirs() {
+        List<Path> dirs = new ArrayList<>();
+        dirs.add(root.resolve(SCOPE_PRIVATE));
+        dirs.add(root.resolve(SCOPE_SHARED));
+        dirs.add(root);
+        try (Stream<Path> children = Files.list(root)) {
+            children.filter(Files::isDirectory)
+                    .filter(p -> p.getFileName().toString().startsWith(KB_DIR_PREFIX))
+                    .sorted()
+                    .forEach(dirs::add);
+        } catch (IOException e) {
+            log.debug("枚举库目录失败（只影响回退查找）: {}", e.getMessage());
+        }
+        return dirs;
     }
 
     /**

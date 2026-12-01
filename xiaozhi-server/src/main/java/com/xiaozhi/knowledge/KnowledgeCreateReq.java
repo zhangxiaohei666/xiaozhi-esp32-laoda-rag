@@ -13,10 +13,28 @@ import lombok.Data;
 @Data
 public class KnowledgeCreateReq {
 
+    /**
+     * 目标知识库 id。可空。
+     *
+     * <p>为空时的落点（2026-12-01 起）：
+     * <ul>
+     *   <li>管理员 → 默认库 {@code 1}（校园公共资料）</li>
+     *   <li>普通用户 → 自己名下的「我的私人资料」库，不存在则自动建一个</li>
+     * </ul>
+     * 这样旧前端（还不知道有 kbId）传上来的行为与改造前一致，不会 500。
+     */
+    private Long kbId;
+
     /** 归类，可空；空则用文件头部解析出的「来源栏目」，再空则「未分类」 */
     private String category;
 
-    /** 可见性：private（默认）/ shared（仅管理员可设） */
+    /**
+     * 可见性。
+     *
+     * @deprecated 2026-12-01 起<b>服务端不再读这个字段</b>：可见性由所属库的 scope 决定。
+     *             保留它只是为了让旧前端不报错，传什么都不影响结果。
+     */
+    @Deprecated
     private String scope;
 
     /** 原文链接，可空 */

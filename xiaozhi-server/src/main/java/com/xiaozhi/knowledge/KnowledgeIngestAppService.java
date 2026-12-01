@@ -5,10 +5,12 @@ import com.xiaozhi.ai.rag.DocumentIngestService;
 import com.xiaozhi.ai.rag.QdrantRagService;
 import com.xiaozhi.common.exception.OperationFailedException;
 import com.xiaozhi.common.exception.ResourceNotFoundException;
+import com.xiaozhi.common.model.bo.KnowledgeBaseBO;
 import com.xiaozhi.common.model.bo.KnowledgeChunkBO;
 import com.xiaozhi.common.model.bo.KnowledgeDetailBO;
 import com.xiaozhi.common.model.bo.KnowledgeDocBO;
 import com.xiaozhi.knowledge.service.KnowledgeAccessGuard;
+import com.xiaozhi.knowledge.service.KnowledgeBaseService;
 import com.xiaozhi.knowledge.service.KnowledgeDocService;
 import com.xiaozhi.knowledge.service.KnowledgeOriginalFiles;
 import jakarta.annotation.Resource;
@@ -77,6 +79,9 @@ public class KnowledgeIngestAppService {
     private KnowledgeAccessGuard knowledgeAccessGuard;
 
     @Resource
+    private KnowledgeBaseService knowledgeBaseService;
+
+    @Resource
     private QdrantRagService qdrantRagService;
 
     /**
@@ -119,24 +124,32 @@ public class KnowledgeIngestAppService {
         //    上传侧不再自己维护一份拷贝：以后加 PDF/Word 只改那里，这里自动放开。
         DocumentFormats.assertAcceptable(fileName, content == null ? 0 : content.length);
 
-        String scope = StringUtils.hasText(request.getScope())
-                ? request.getScope().trim()
-                : KnowledgeDocBO.SCOPE_PRIVATE;
-        // 第 3 层鉴权（位于 ① 与 ② 之间：必须早于任何落盘动作 —— 没权限的请求
-        // 不该在磁盘上留下任何东西；javadoc 里用"① 之后、② 之前"来锚定这一步）
-        knowledgeAccessGuard.assertCanCreateScope(scope);
-
         int ownerId = userId == null ? 0 : userId;
+
+        // ①' 落到哪个库 + 第 3 层鉴权（2026-12-01）
+        //
+        //   - 请求指定了 kbId → 库必须存在且启用，再由 assertCanWriteKb 判"我能不能写"。
+        //     普通用户写公共库会被拦（否则上传接口一收 kbId，就成了"把私人文件塞进公共库"的洞）。
+        //   - 没指定 → 管理员落默认公共库；普通用户落自己的「我的私人资料」，没有就自动建。
+        //     旧前端与抓取脚本都不知道 kbId，必须给他们一条能走通的路，否则会 403。
+        //
+        //   ⚠️ scope 从此由库决定，request.scope 不再参与任何判断。
+        //      文档表上的 scope 列降级为冗余展示，写入时跟着库走一遍，避免列表页显示空白。
+        KnowledgeBaseBO kb = resolveTargetKb(request.getKbId(), ownerId);
+        knowledgeAccessGuard.assertCanWriteKb(kb, userId);
+
+        long kbId = kb.getId();
+        String scope = kb.sharedScope() ? KnowledgeDocBO.SCOPE_SHARED : KnowledgeDocBO.SCOPE_PRIVATE;
 
         // ② 内容指纹（与身份无关，只由内容决定）
         String contentHash = DocumentIngestService.computeContentHash(content);
 
-        // ②' 私人资料配额：只限普通用户，管理员与 shared 不限。
+        // ②' 私人资料配额：只限普通用户，管理员与公共库不限。
         //     同一内容重传走"复用已有记录"，不算新增，必须先查一次；否则用户在 20 份时
         //     连改个归类都传不上去。
         if (!knowledgeAccessGuard.isAdmin()
-                && KnowledgeDocBO.SCOPE_PRIVATE.equalsIgnoreCase(scope)
-                && knowledgeDocService.findByOwnerAndHash(ownerId, contentHash) == null
+                && !kb.sharedScope()
+                && knowledgeDocService.findByKbAndHash(kbId, contentHash) == null
                 && knowledgeDocService.countPrivateByOwner(ownerId) >= MAX_PRIVATE_DOCS) {
             throw new IllegalArgumentException(
                 "私人资料最多 " + MAX_PRIVATE_DOCS + " 份，请先删除不用的资料");
@@ -148,7 +161,7 @@ public class KnowledgeIngestAppService {
         DocumentIngestService.HeaderInfo header = parseHeaderOf(content);
 
         // ④ 找到或创建账本记录，拿到 docId（磁盘文件名要用它做前缀）
-        Long docId = resolveDocId(ownerId, contentHash, fileName, request, scope, header);
+        Long docId = resolveDocId(kbId, ownerId, contentHash, fileName, request, scope, header);
 
         // ⑤ 原文落盘（按 scope 分目录：private/ 与 shared/，老文件留在根下由 resolve 回退兼容）。
         //    2026-11-30 M1 改为**失败即阻断**：原文是换 embedding 模型 / 改切块规则时唯一的
@@ -159,14 +172,14 @@ public class KnowledgeIngestAppService {
         String previousPath = existing == null ? "" : existing.getFilePath();
         String storedPath;
         try {
-            storedPath = originalFiles.save(fileName, content, docId, scope);
+            storedPath = originalFiles.saveInKb(fileName, content, docId, kbId);
         } catch (Exception e) {
             log.error("原文落盘失败，已阻断入库: docId={}, 文件={}, 原因={}", docId, fileName, e.getMessage());
             knowledgeDocService.markFailed(docId, "原文落盘失败：" + e.getMessage());
             throw new OperationFailedException("原文保存失败，未入库：" + e.getMessage(), e);
         }
-        // scope 改了（private ↔ shared）会写到另一个子目录，旧副本必须删掉，
-        // 否则一份私人资料转公共后，private/ 里还留着一份谁也不再管理的残留。
+        // 换库（本期不做，但路径规则已改成 kb-<id>/）会写到另一个目录，旧副本必须删掉，
+        // 否则一份资料在两个库目录下各留一份，重建时会被灌两次。
         //
         // ⚠️ 必须比**解析后的绝对路径**，不能只比字符串（2026-11-30 重入库实测踩到）：
         //    账本里旧路径是根相对的 "76-x.md"，新路径是 "private/76-x.md"，字符串不等；
@@ -185,7 +198,7 @@ public class KnowledgeIngestAppService {
         // ⑥ 解析 → 切块 → 向量化 → 写 Qdrant
         DocumentIngestService.IngestOptions options = new DocumentIngestService.IngestOptions(
                 docId, contentHash, storedPath,
-                request.getUrl(), userId, scope, request.getCategory(), request.getPublishDate());
+                request.getUrl(), userId, scope, request.getCategory(), request.getPublishDate(), kbId);
         DocumentIngestService.IngestResult result;
         try {
             result = documentIngestService.ingest(fileName, content, options);
@@ -222,12 +235,117 @@ public class KnowledgeIngestAppService {
     }
 
     /**
+     * 按 docId 重建：读磁盘原文 → 重新切块 → 换向量与分块目录。
+     *
+     * <p><b>与 {@link #create} 的唯一区别就是"不落盘、不删原文、不新建账本记录"。</b>
+     * 跳过 ①②③④⑤ 五步，直接从账本取原文路径读字节，只做 ⑥⑦。
+     *
+     * <p>为什么必须单开一条路：重建走上传时，第 ⑤ 步会按 docId 重写一份原文，
+     * 再拿"解析后的绝对路径"比新旧决定要不要删旧副本。原文内容不变时这一步
+     * 恰好写回同一路径同一字节，所以"看起来没事"——<b>但那是碰巧，不是设计</b>。
+     * 哪天重建时改了标题或补了来源行，就会真的走进落盘与删旧副本分支。
+     *
+     * <p>换 embedding 模型、改切块规则后应该用它，而不是把 73 篇原文重传一遍。
+     *
+     * <p><b>失败语义与 create 第 ⑥ 步一致</b>：只 {@code markFailed}，不删向量、不删原文。
+     * 原文是唯一无损源，重建失败后修好代码再调一次即可。
+     *
+     * @param docId 账本主键
+     * @return 与上传同构的结果（id / title / charCount / chunkCount / status / costMs）
+     */
+    public Map<String, Object> reindex(Long docId) {
+        KnowledgeDocBO doc = knowledgeDocService.get(docId);
+        if (doc == null) {
+            throw new IllegalArgumentException("文档不存在: " + docId);
+        }
+        // 与删除同一套权限：自己传的私有件、或管理员管公共件
+        knowledgeAccessGuard.assertCanModify(doc, knowledgeAccessGuard.currentUserId());
+
+        String filePath = doc.getFilePath();
+        if (!StringUtils.hasText(filePath)) {
+            throw new OperationFailedException("该文档没有原文路径，无法重建: docId=" + docId);
+        }
+        java.nio.file.Path absolute = originalFiles.resolve(filePath);
+        if (absolute == null || !java.nio.file.Files.isReadable(absolute)) {
+            throw new OperationFailedException(
+                    "原文不存在或不可读，无法重建: docId=" + docId + ", path=" + filePath);
+        }
+
+        byte[] content;
+        try {
+            content = java.nio.file.Files.readAllBytes(absolute);
+        } catch (Exception e) {
+            throw new OperationFailedException("读取原文失败：" + e.getMessage(), e);
+        }
+
+        // 指纹、归类、可见性、归属全部沿用账本，不重算 —— 重算是上传的职责
+        DocumentIngestService.IngestOptions options = new DocumentIngestService.IngestOptions(
+                docId, doc.getContentHash(), filePath,
+                doc.getUrl(), doc.getUserId(), doc.getScope(), doc.getCategory(),
+                doc.getPublishDate() == null ? null : doc.getPublishDate().toString());
+
+        long begin = System.currentTimeMillis();
+        DocumentIngestService.IngestResult result;
+        try {
+            result = documentIngestService.ingest(doc.getFileName(), content, options);
+        } catch (Exception e) {
+            knowledgeDocService.markFailed(docId, e.getMessage());
+            log.error("重建失败，已保留原有向量与原文: docId={}, 文件={}, 原因={}",
+                    docId, doc.getFileName(), e.getMessage());
+            throw new OperationFailedException("重建失败：" + e.getMessage(), e);
+        }
+
+        knowledgeDocService.replaceChunks(docId, buildChunkRows(result, docId));
+        // 第四个参数传账本原路径：重建不落盘，路径不会变
+        knowledgeDocService.markSuccess(docId, result.charCount(), result.chunkCount(), filePath);
+
+        Map<String, Object> data = new LinkedHashMap<>();
+        data.put("id", docId);
+        data.put("contentHash", doc.getContentHash());
+        data.put("title", result.title());
+        data.put("charCount", result.charCount());
+        data.put("chunkCount", result.chunkCount());
+        data.put("scope", doc.getScope());
+        data.put("costMs", System.currentTimeMillis() - begin);
+        data.put("status", KnowledgeDocBO.STATUS_SUCCESS);
+        return data;
+    }
+
+    /**
+     * 决定这次上传落到哪个库。
+     *
+     * <p>三条路：
+     * <ol>
+     *   <li>请求带了 {@code kbId} → 用指定的库（存在性与启用状态由 {@code assertEnabled} 保证，
+     *       写权限由调用方的 {@code assertCanWriteKb} 判）</li>
+     *   <li>没带 + 管理员 → 默认库「校园公共资料」（{@code id=1}）</li>
+     *   <li>没带 + 普通用户 → 自己的「我的私人资料」，没有就自动建</li>
+     * </ol>
+     *
+     * <p>第 3 条是<b>兼容旧前端的兜底</b>：不加它的话，普通用户上传会因为
+     * "没指定库 → 落到公共库 → 只有管理员能写公共库"而突然 403。
+     */
+    private KnowledgeBaseBO resolveTargetKb(Long requestedKbId, int ownerId) {
+        if (requestedKbId != null) {
+            return knowledgeBaseService.assertEnabled(requestedKbId);
+        }
+        if (knowledgeAccessGuard.isAdmin()) {
+            KnowledgeBaseBO def = knowledgeBaseService.getDefault();
+            if (def == null) {
+                throw new OperationFailedException("默认知识库不存在，请先执行数据库迁移（V98）");
+            }
+            return def;
+        }
+        return knowledgeBaseService.getOrCreatePrivate(ownerId);
+    }
+
+    /**
      * 找到或创建账本记录，返回它的 id。
      *
-     * <p><b>去重维度是「内容」，不是「文件名」</b>（唯一键 {@code uk_owner_hash(userId, contentHash)}，
+     * <p><b>去重维度是「内容 + 库」，不是「文件名」</b>（唯一键 {@code uk_kb_hash(kbId, contentHash)}，
      * contentHash = sha256(字节数|md5(内容))，不含文件名）。三种情况：
      * <ol>
-     *   <li>该用户已有<b>同内容</b>文档 → 复用 id，重置为 processing
+     *   <li>该库已有<b>同内容</b>文档 → 复用 id，重置为 processing
      *       （原样重传、或只改归类/可见性/文件名时走这条）</li>
      *   <li>没有 → 新建（自增 id 回填到入参对象）。<b>改了正文就属于这一条</b></li>
      *   <li>插入时撞唯一键（并发上传同一文件）→ 重新查一次再复用</li>
@@ -239,28 +357,28 @@ public class KnowledgeIngestAppService {
      * <b>当前 docId</b> 过滤的，新 id 下没有可删的东西）。结果：同一篇资料在库里
      * 存着新旧两版，检索时两版都可能命中。要真正替换，必须先删旧文档再上传。
      */
-    private Long resolveDocId(int ownerId, String contentHash, String fileName,
+    private Long resolveDocId(long kbId, int ownerId, String contentHash, String fileName,
                               KnowledgeCreateReq req, String scope,
                               DocumentIngestService.HeaderInfo header) {
-        KnowledgeDocBO existing = knowledgeDocService.findByOwnerAndHash(ownerId, contentHash);
+        KnowledgeDocBO existing = knowledgeDocService.findByKbAndHash(kbId, contentHash);
         if (existing != null) {
-            knowledgeDocService.resetToProcessing(withMeta(existing.getId(), contentHash, ownerId,
+            knowledgeDocService.resetToProcessing(withMeta(existing.getId(), kbId, contentHash, ownerId,
                     fileName, req, scope, header));
             return existing.getId();
         }
 
-        KnowledgeDocBO doc = withMeta(null, contentHash, ownerId, fileName, req, scope, header);
+        KnowledgeDocBO doc = withMeta(null, kbId, contentHash, ownerId, fileName, req, scope, header);
         try {
             knowledgeDocService.insertProcessing(doc);
             return doc.getId();
         } catch (DuplicateKeyException e) {
             // 并发：另一个请求刚插进去同一份内容 → 重查并复用
-            KnowledgeDocBO again = knowledgeDocService.findByOwnerAndHash(ownerId, contentHash);
+            KnowledgeDocBO again = knowledgeDocService.findByKbAndHash(kbId, contentHash);
             if (again == null) {
                 throw new OperationFailedException("入库时发生并发冲突且无法定位已有记录，请重试", e);
             }
             log.info("并发重复上传，复用已有记录: id={}", again.getId());
-            knowledgeDocService.resetToProcessing(withMeta(again.getId(), contentHash, ownerId,
+            knowledgeDocService.resetToProcessing(withMeta(again.getId(), kbId, contentHash, ownerId,
                     fileName, req, scope, header));
             return again.getId();
         }
@@ -272,11 +390,12 @@ public class KnowledgeIngestAppService {
      * <p>只填用户这次提交能决定的字段；status / 字数 / 块数这些由 service 层按流程自己维护，
      * 编排层不去猜。
      */
-    private static KnowledgeDocBO withMeta(Long id, String contentHash, int ownerId,
+    private static KnowledgeDocBO withMeta(Long id, long kbId, String contentHash, int ownerId,
                                            String fileName, KnowledgeCreateReq req, String scope,
                                            DocumentIngestService.HeaderInfo header) {
         KnowledgeDocBO doc = new KnowledgeDocBO();
         doc.setId(id);
+        doc.setKbId(kbId);
         doc.setContentHash(contentHash);
         doc.setHashVersion(KnowledgeDocBO.HASH_VERSION_CURRENT);
         doc.setTitle(stripExtension(fileName));

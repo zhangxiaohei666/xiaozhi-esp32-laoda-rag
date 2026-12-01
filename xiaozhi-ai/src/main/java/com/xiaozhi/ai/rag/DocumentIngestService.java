@@ -182,13 +182,32 @@ public class DocumentIngestService {
      * @param scope       可见性 private / shared；空则 private
      * @param category    归类；空则用 md 头部「来源栏目：」
      * @param publishDate 发布日期 yyyy-MM-dd；空则用 md 头部「发布日期：」
+     * @param kbId        所属知识库 id，写进向量 payload 的 {@code kb_id}，检索时按它过滤。
+     *                    为空按默认库 {@code 1} 处理（2026-12-01 加）
      */
     public record IngestOptions(Long docId, String contentHash, String storedPath, String sourceUrl,
-                                Integer userId, String scope, String category, String publishDate) {
+                                Integer userId, String scope, String category, String publishDate,
+                                Long kbId) {
 
-        /** 抓取器/批量导入的便捷构造：无指纹、不落盘、共享可见。 */
+        /** 抓取器/批量导入的便捷构造：无指纹、不落盘、共享可见、落默认库。 */
         public static IngestOptions of(String sourceUrl, Integer userId) {
-            return new IngestOptions(null, null, null, sourceUrl, userId, "shared", null, null);
+            return new IngestOptions(null, null, null, sourceUrl, userId, "shared", null, null, 1L);
+        }
+
+        /**
+         * 兼容构造：不带 kbId 的老调用方自动落默认库。
+         *
+         * <p>保留它是为了让 {@code DocumentIngestService} 的签名改动不外溢到每个调用点；
+         * 真正需要按库入库的地方请用 9 参构造，否则资料会被静默塞进默认库。
+         */
+        public IngestOptions(Long docId, String contentHash, String storedPath, String sourceUrl,
+                             Integer userId, String scope, String category, String publishDate) {
+            this(docId, contentHash, storedPath, sourceUrl, userId, scope, category, publishDate, 1L);
+        }
+
+        /** 实际写进 payload 的库号：null 兜底成默认库。 */
+        public long kbIdOrDefault() {
+            return kbId == null ? 1L : kbId;
         }
     }
 
@@ -335,8 +354,11 @@ public class DocumentIngestService {
             metadata.put("url", effectiveUrl);
             metadata.put("category", category);
             metadata.put("publish_date", publishDate);
-            // scope 是检索时的可见性开关：private 只给本人，shared 给所有人
+            // scope 是冗余展示与老逻辑兜底；2026-12-01 起**检索的可见性由 kb_id 决定**
             metadata.put("scope", scope);
+            // 所属知识库。检索时必须按它过滤（用户能看的库集合），
+            // 没有这个字段的老点会被迁移脚本补上，补不上的要重建。
+            metadata.put("kb_id", opts.kbIdOrDefault());
             metadata.put("updated_at", updatedAt);
             metadata.put("user_id", ownerId);
             metadata.put("chunk_index", i);

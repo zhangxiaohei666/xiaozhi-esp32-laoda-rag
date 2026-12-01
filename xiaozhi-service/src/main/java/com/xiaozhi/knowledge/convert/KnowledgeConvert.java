@@ -1,11 +1,14 @@
 package com.xiaozhi.knowledge.convert;
 
+import com.xiaozhi.common.model.bo.KnowledgeBaseBO;
 import com.xiaozhi.common.model.bo.KnowledgeChunkBO;
 import com.xiaozhi.common.model.bo.KnowledgeDetailBO;
 import com.xiaozhi.common.model.bo.KnowledgeDocBO;
+import com.xiaozhi.common.model.resp.KnowledgeBaseResp;
 import com.xiaozhi.common.model.resp.KnowledgeChunkResp;
 import com.xiaozhi.common.model.resp.KnowledgeDetailResp;
 import com.xiaozhi.common.model.resp.KnowledgeDocResp;
+import com.xiaozhi.knowledge.dal.mysql.dataobject.KnowledgeBaseDO;
 import com.xiaozhi.knowledge.dal.mysql.dataobject.KnowledgeChunkDO;
 import com.xiaozhi.knowledge.dal.mysql.dataobject.KnowledgeDocDO;
 import org.mapstruct.Mapper;
@@ -27,8 +30,23 @@ import org.mapstruct.Mapper;
 @Mapper(componentModel = "spring")
 public interface KnowledgeConvert {
 
+    /** DO → BO（库；service 模块内部使用）。 */
+    KnowledgeBaseBO toBO(KnowledgeBaseDO baseDO);
+
+    /**
+     * BO → DO（库）。
+     *
+     * <p>注意 BO 上的 {@code sharedScope()} / {@code active()} 不是 getter 命名，
+     * MapStruct 不会把它们当属性，所以这里只映射真实字段。
+     */
+    KnowledgeBaseDO toDO(KnowledgeBaseBO baseBO);
+
     /** DO → BO（service 模块内部使用）。 */
     KnowledgeDocBO toBO(KnowledgeDocDO docDO);
+
+    /** BO → Resp（库；{@code docCount} 由 Controller 现查现填）。 */
+    @org.mapstruct.Mapping(target = "docCount", ignore = true)
+    KnowledgeBaseResp toResp(KnowledgeBaseBO baseBO);
 
     /** DO → BO（service 模块内部使用）。 */
     KnowledgeChunkBO toBO(KnowledgeChunkDO chunkDO);

@@ -7,7 +7,9 @@ import com.xiaozhi.ai.rag.DocumentIngestService;
 import com.xiaozhi.ai.rag.QdrantRagService;
 import com.xiaozhi.ai.rag.RetrievalService;
 import com.xiaozhi.common.model.PageResult;
+import com.xiaozhi.common.model.bo.KnowledgeBaseBO;
 import com.xiaozhi.common.model.bo.KnowledgeDocBO;
+import com.xiaozhi.common.model.resp.KnowledgeBaseResp;
 import com.xiaozhi.common.model.resp.KnowledgeCreateResultResp;
 import com.xiaozhi.common.model.resp.KnowledgeDetailResp;
 import com.xiaozhi.common.model.resp.KnowledgeDocResp;
@@ -18,6 +20,7 @@ import com.xiaozhi.common.model.resp.KnowledgeStatsResp;
 import com.xiaozhi.common.web.ApiResponse;
 import com.xiaozhi.knowledge.convert.KnowledgeConvert;
 import com.xiaozhi.knowledge.service.KnowledgeAccessGuard;
+import com.xiaozhi.knowledge.service.KnowledgeBaseService;
 import com.xiaozhi.knowledge.service.KnowledgeDocService;
 import com.xiaozhi.server.web.BaseController;
 import com.xiaozhi.user.service.UserService;
@@ -30,6 +33,8 @@ import org.springframework.web.bind.annotation.DeleteMapping;
 import org.springframework.web.bind.annotation.GetMapping;
 import org.springframework.web.bind.annotation.PathVariable;
 import org.springframework.web.bind.annotation.PostMapping;
+import org.springframework.web.bind.annotation.PutMapping;
+import org.springframework.web.bind.annotation.RequestBody;
 import org.springframework.web.bind.annotation.RequestMapping;
 import org.springframework.web.bind.annotation.RequestParam;
 import org.springframework.web.bind.annotation.RequestPart;
@@ -37,6 +42,7 @@ import org.springframework.web.bind.annotation.ResponseBody;
 import org.springframework.web.bind.annotation.RestController;
 import org.springframework.web.multipart.MultipartFile;
 
+import java.util.ArrayList;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
@@ -80,6 +86,9 @@ public class KnowledgeController extends BaseController {
 
     @Resource
     private KnowledgeAccessGuard knowledgeAccessGuard;
+
+    @Resource
+    private KnowledgeBaseService knowledgeBaseService;
 
     @Resource
     private KnowledgeIngestAppService knowledgeIngestAppService;
@@ -151,7 +160,9 @@ public class KnowledgeController extends BaseController {
             @Parameter(description = "文档文件（txt / md / markdown，≤ 20MB）")
             @RequestPart("file") MultipartFile file,
             @Parameter(description = "归类，可空") @RequestParam(required = false) String category,
-            @Parameter(description = "可见性 private/shared，默认 private")
+            @Parameter(description = "目标知识库ID，可空（管理员默认公共库，普通用户默认自己的私有库）")
+            @RequestParam(required = false) Long kbId,
+            @Parameter(description = "可见性（已废弃，由库决定，传了也不生效）")
             @RequestParam(required = false) String scope,
             @Parameter(description = "原文链接，可空") @RequestParam(required = false) String url,
             @Parameter(description = "发布日期 yyyy-MM-dd，可空")
@@ -171,6 +182,8 @@ public class KnowledgeController extends BaseController {
 
         KnowledgeCreateReq req = new KnowledgeCreateReq();
         req.setCategory(category);
+        // kbId 决定落哪个库，也是 scope 的唯一来源（2026-12-01）；scope 参数不再往下传
+        req.setKbId(kbId);
         req.setScope(scope);
         req.setUrl(url);
         req.setPublishDate(publishDate);
@@ -203,6 +216,7 @@ public class KnowledgeController extends BaseController {
     public ApiResponse<PageResult<KnowledgeDocResp>> listDocuments(
             @Parameter(description = "页码") @RequestParam(value = "pageNo", defaultValue = "1") int pageNo,
             @Parameter(description = "每页条数") @RequestParam(value = "pageSize", defaultValue = "20") int pageSize,
+            @Parameter(description = "知识库ID，为空表示不限") @RequestParam(value = "kbId", required = false) Long kbId,
             @Parameter(description = "归类") @RequestParam(value = "category", required = false) String category,
             @Parameter(description = "状态") @RequestParam(value = "status", required = false) String status,
             @Parameter(description = "可见性") @RequestParam(value = "scope", required = false) String scope,
@@ -212,7 +226,7 @@ public class KnowledgeController extends BaseController {
         Integer ownerFilter = isAdmin ? null : knowledgeAccessGuard.currentUserId();
         PageResult<KnowledgeDocResp> result = knowledgeDocService.page(
                 Math.max(1, pageNo), Math.min(Math.max(1, pageSize), 200),
-                category, status, scope, keyword, ownerFilter)
+                kbId, category, status, scope, keyword, ownerFilter)
                 .map(knowledgeConvert::toResp);
         // 管理员看到全局列表，补上归属用户名，否则只有 userId 数字无法区分谁传的
         if (isAdmin) {
@@ -270,6 +284,134 @@ public class KnowledgeController extends BaseController {
         return ApiResponse.success(knowledgeDocService.listCategories(ownerFilter));
     }
 
+    // ==================== 知识库（分组） ====================
+
+    /**
+     * 我能看到的库列表。
+     *
+     * <p>管理员 = 全部启用库；普通用户 = 所有公共库 + 自己名下的库。
+     * 每条带 {@code docCount}，列表页直接显示"N 篇"，前端不用再逐库查一次。
+     *
+     * <p><b>停用的库也返回</b>（{@code enabled=0}）：用户要能看到自己停用的库并重新启用它，
+     * 只是检索时不会下发。过滤在 {@code visibleKbIds} 里做。
+     */
+    @GetMapping("/bases")
+    @ResponseBody
+    @SaCheckPermission("system:knowledge:api:list")
+    @Operation(summary = "知识库列表", description = "管理员看全部，普通用户看公共库 + 自己名下的库")
+    public ApiResponse<List<KnowledgeBaseResp>> listBases() {
+        Integer userId = knowledgeAccessGuard.currentUserId();
+        boolean admin = knowledgeAccessGuard.isAdmin();
+        List<KnowledgeBaseBO> bases = knowledgeBaseService.listVisible(userId, admin);
+        List<KnowledgeBaseResp> result = new ArrayList<>(bases.size());
+        for (KnowledgeBaseBO kb : bases) {
+            result.add(toBaseResp(kb));
+        }
+        return ApiResponse.success(result);
+    }
+
+    /**
+     * 建库。
+     *
+     * <p>普通用户只能建私有库；要建公共库必须是管理员
+     * （沿用 {@code assertCanCreateScope}，与旧上传接口同一套判断）。
+     */
+    @PostMapping("/bases")
+    @ResponseBody
+    @SaCheckPermission("system:knowledge:api:upload")
+    @Operation(summary = "建库", description = "普通用户只能建私有库；公共库仅管理员")
+    public ApiResponse<KnowledgeBaseResp> createBase(@RequestBody KnowledgeBaseReq req) {
+        if (!org.springframework.util.StringUtils.hasText(req.getName())) {
+            throw new IllegalArgumentException("库名不能为空");
+        }
+        Integer userId = knowledgeAccessGuard.currentUserId();
+        String scope = org.springframework.util.StringUtils.hasText(req.getScope())
+                ? req.getScope().trim()
+                : KnowledgeDocBO.SCOPE_PRIVATE;
+        knowledgeAccessGuard.assertCanCreateScope(scope);
+
+        KnowledgeBaseBO bo = new KnowledgeBaseBO();
+        bo.setName(req.getName().trim());
+        bo.setScope(scope);
+        // 公共库的归属人固定 0（无主），私有库挂到当前用户
+        bo.setOwnerId(KnowledgeDocBO.SCOPE_SHARED.equalsIgnoreCase(scope)
+                ? KnowledgeBaseBO.OWNER_PUBLIC : userId);
+        bo.setDescription(req.getDescription());
+        bo.setChunkMethod(req.getChunkMethod());
+        bo.setChunkTokenNum(req.getChunkTokenNum());
+        bo.setChunkOverlap(req.getChunkOverlap());
+        bo.setEnabled(req.getEnabled());
+        knowledgeBaseService.insert(bo);
+
+        KnowledgeBaseResp resp = knowledgeConvert.toResp(bo);
+        resp.setDocCount(0L);
+        return ApiResponse.success(resp);
+    }
+
+    /**
+     * 改库。只能改自己的库（管理员不限）。
+     *
+     * <p><b>改不了可见性与归属</b>：请求里的 {@code scope} 字段在这个接口被忽略，
+     * 改可见性要走专门的接口（本期不做）。理由见 {@code KnowledgeBaseService.update}。
+     */
+    @PutMapping("/bases/{id}")
+    @ResponseBody
+    @SaCheckPermission("system:knowledge:api:upload")
+    @Operation(summary = "改库", description = "改名字/说明/切法/启用状态；不能改可见性")
+    public ApiResponse<KnowledgeBaseResp> updateBase(
+            @Parameter(description = "库ID") @PathVariable("id") Long id,
+            @RequestBody KnowledgeBaseReq req) {
+        Integer userId = knowledgeAccessGuard.currentUserId();
+        KnowledgeBaseBO kb = knowledgeBaseService.get(id);
+        knowledgeAccessGuard.assertCanManageKb(kb, userId);
+
+        if (org.springframework.util.StringUtils.hasText(req.getName())) {
+            kb.setName(req.getName().trim());
+        }
+        if (req.getDescription() != null) {
+            kb.setDescription(req.getDescription());
+        }
+        if (org.springframework.util.StringUtils.hasText(req.getChunkMethod())) {
+            kb.setChunkMethod(req.getChunkMethod().trim());
+        }
+        if (req.getChunkTokenNum() != null) {
+            kb.setChunkTokenNum(req.getChunkTokenNum());
+        }
+        if (req.getChunkOverlap() != null) {
+            kb.setChunkOverlap(req.getChunkOverlap());
+        }
+        if (req.getEnabled() != null) {
+            kb.setEnabled(req.getEnabled());
+        }
+        knowledgeBaseService.update(kb);
+        return ApiResponse.success(toBaseResp(kb));
+    }
+
+    /**
+     * 删库。<b>非空库拒绝删除</b>，默认库拒绝删除。
+     *
+     * <p>不做级联：删一个库要同时清向量、原文、文档账本、块账本四处，任一处失败就是脏数据。
+     * 强制先清空再删，成本低且可逆。
+     */
+    @DeleteMapping("/bases/{id}")
+    @ResponseBody
+    @SaCheckPermission("system:knowledge:api:delete")
+    @Operation(summary = "删库", description = "空库才能删；默认库不能删")
+    public ApiResponse<Void> deleteBase(@Parameter(description = "库ID") @PathVariable("id") Long id) {
+        Integer userId = knowledgeAccessGuard.currentUserId();
+        KnowledgeBaseBO kb = knowledgeBaseService.get(id);
+        knowledgeAccessGuard.assertCanManageKb(kb, userId);
+        knowledgeBaseService.delete(id);
+        return ApiResponse.success();
+    }
+
+    /** 库 BO → Resp，顺带补 docCount。 */
+    private KnowledgeBaseResp toBaseResp(KnowledgeBaseBO kb) {
+        KnowledgeBaseResp resp = knowledgeConvert.toResp(kb);
+        resp.setDocCount(knowledgeBaseService.countDocs(kb.getId()));
+        return resp;
+    }
+
     // ==================== 删除 ====================
 
     /**
@@ -286,6 +428,26 @@ public class KnowledgeController extends BaseController {
         Integer userId = knowledgeAccessGuard.currentUserId();
         knowledgeIngestAppService.delete(id, userId);
         return ApiResponse.success();
+    }
+
+    /**
+     * 按 docId 重建索引：读磁盘原文 → 重新切块 → 换向量与分块目录。
+     *
+     * <p><b>不落盘、不删原文、不新建账本</b>，这是与上传的本质区别。
+     * 换 embedding 模型或改切块规则后用它，不要把原文重传一遍——
+     * 重传会走进落盘与删旧副本分支，原文是唯一无损源，不能拿去冒险。
+     *
+     * <p>权限复用 {@code upload}：重建等价于"重新入库一次"，
+     * 不该比上传更低，也不必新造一个权限码去改权限表。
+     */
+    @PostMapping("/documents/{id}/reindex")
+    @ResponseBody
+    @SaCheckPermission("system:knowledge:api:upload")
+    @Operation(summary = "重建文档索引",
+            description = "按 docId 读原文重新切块，不落盘、不删原文；改切块规则或换模型后使用")
+    public ApiResponse<KnowledgeCreateResultResp> reindexDocument(
+            @Parameter(description = "文档ID（账本自增主键）") @PathVariable("id") Long id) {
+        return ApiResponse.success(toCreateResult(knowledgeIngestAppService.reindex(id)));
     }
 
     // ==================== 检索调试 ====================

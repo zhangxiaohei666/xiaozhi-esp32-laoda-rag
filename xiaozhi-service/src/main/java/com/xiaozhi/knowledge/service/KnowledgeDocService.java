@@ -59,12 +59,16 @@ public interface KnowledgeDocService {
     KnowledgeDocBO get(Long id);
 
     /**
-     * 按「所属用户 + 内容指纹」查，用于去重。
+     * 按「所属库 + 内容指纹」查，用于去重。
      *
-     * <p><b>跨环境同步/合并时必须用这个方法定位文档，不能用 id</b>：
-     * id 只在单库内有效，contentHash 才是内容决定的稳定标识。
+     * <p><b>2026-12-01 由 {@code findByOwnerAndHash(userId, hash)} 改来</b>：
+     * 去重维度从"谁传的"变成"传进哪个库"。同一个库里同一份内容只留一条，
+     * 同一份文件放进两个库算两条（各自有自己的块与向量）。
+     *
+     * <p>这也意味着 <b>公共库里 A 传过的文件，B 再传不会新增记录</b>，
+     * 而是复用 A 那条（{@code userId} 仍是 A）。这是"公共库只留一份"的必然结果。
      */
-    KnowledgeDocBO findByOwnerAndHash(Integer userId, String contentHash);
+    KnowledgeDocBO findByKbAndHash(Long kbId, String contentHash);
 
     /** 分块目录，按 chunkIndex 升序（不含正文）。 */
     List<KnowledgeChunkBO> listChunks(Long docId);
@@ -72,10 +76,11 @@ public interface KnowledgeDocService {
     /**
      * 分页查询。
      *
+     * @param kbId        非空时只看这个库；为空表示不限库
      * @param ownerUserId 非空时按「自己的 或 共享的」过滤；为 null 表示不限（管理员）
      */
     PageResult<KnowledgeDocBO> page(int pageNo, int pageSize,
-                                    String category, String status, String scope, String keyword,
+                                    Long kbId, String category, String status, String scope, String keyword,
                                     Integer ownerUserId);
 
     /** 删除账本（分块先删，文档后删）。 */

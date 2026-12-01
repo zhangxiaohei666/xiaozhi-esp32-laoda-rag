@@ -24,8 +24,9 @@ import java.time.LocalDate;
  *       主键和关联关系完全不动。</li>
  * </ul>
  *
- * <p>去重靠 {@code UNIQUE KEY uk_owner_hash (userId, contentHash)}，
- * 不靠主键：同一用户重复上传同一内容 → 唯一键冲突 → 走"更新已有记录"而不是新增。
+ * <p>去重靠 {@code UNIQUE KEY uk_kb_hash (kbId, contentHash)}（2026-12-01 由
+ * {@code uk_owner_hash (userId, contentHash)} 改来）：<b>同一个库里同一份内容只留一条</b>。
+ * 同一份文件放进两个库算两条，各自有自己的块与向量 —— 这是加"库"这一层的前提。
  */
 @Data
 @EqualsAndHashCode(callSuper = true)
@@ -57,6 +58,15 @@ public class KnowledgeDocDO extends BaseDO {
     /** 主键（身份）。自增，永不变；仅单库内有效，不跨环境传输。 */
     @TableId(value = "id", type = IdType.AUTO)
     private Long id;
+
+    /**
+     * 所属知识库（= {@code sys_knowledge_base.id}）。
+     *
+     * <p>存量 73 篇全部是 {@code 1}（默认库「校园公共资料」）。
+     * 可见性从此看这条记录指向哪个库，<b>不再看 {@link #scope}</b> ——
+     * 那个字段降级为冗余展示，鉴权代码不许再读它。
+     */
+    private Long kbId;
 
     /** 内容指纹 = sha256(字节数|md5(内容))，不含 userId 与文件名。跨环境靠它匹配。 */
     private String contentHash;

@@ -66,12 +66,28 @@ public final class KnowledgeChunker {
     static final int MERGE_FLOOR_TOKENS = 218;
 
     /**
-     * 相邻块重叠比例。RAGFlow Token Chunker 的 Overlapped percent 默认 <b>0</b>（可调 0~30%）。
+     * 硬切重叠长度（字符）。相邻两片共享 {@code OVERLAP_CHARS} 个字符的尾巴。
      *
-     * <p>本项目旧的 {@code OVERLAP=80} 字在 69 篇语料上一次没触发，是死参数；
-     * 这里对齐默认 0，常量留作"以后要开时改这里"的入口。
+     * <p>语义是<b>重切</b>，不是<b>追加</b>：把下一片的起点往前挪，单片上限不变。
+     * 追加会让块变长、触发新的硬切、块数失真，注入时还会"念两遍"。
+     *
+     * <p>取 100 字而非旧文档 §9.5 的 15~20%（154~205 字）：重切时重叠越长，块数推高越明显，
+     * 100 字足够覆盖被劈开的语义单元。旧的 {@code OVERLAP=80} 字在 69 篇上一次没触发，
+     * 这次同样预期零触发，价值在以后入库的无标点长文（语音转写、聊天记录）。
+     *
+     * <p>放这里而不是 {@code RagProperties}：本类是纯静态工具，没有 Spring 注入，
+     * 同包的 {@code KnowledgeHitRenderer} / {@code RetrievalService} 直接读这个常量即可，
+     * 满足"去重阈值与重叠长度共用一个常量"的要求。
      */
-    static final int OVERLAP_PERCENT = 0;
+    static final int OVERLAP_CHARS = 100;
+
+    /**
+     * 重切时每轮至少前进的字符数，用于防死循环。
+     *
+     * <p>{@code rest = rest.substring(cut - back)} 若 {@code cut <= back} 就会原地打转。
+     * 窗口被长 heading 压到 140 token（约 210 汉字）时，100 字重叠确实可能吃掉大半窗口。
+     */
+    static final int MIN_ADVANCE_CHARS = 100;
 
     /**
      * 表格上下文窗口（token）。RAGFlow 默认 0，可调 0~256；我们设 128。
@@ -988,12 +1004,34 @@ public final class KnowledgeChunker {
             if (!piece.isEmpty()) {
                 out.add(piece);
             }
-            rest = rest.substring(cut).trim();
+            int back = overlapFor(rest, cut);
+            rest = rest.substring(cut - back).trim();
         }
         if (!rest.isEmpty()) {
             out.add(rest);
         }
         return out;
+    }
+
+    /**
+     * 这一刀往回退多少字符，0 表示顺接、不制造重叠。
+     *
+     * <p>两道守卫都是防"重叠反而制造新问题"：
+     * <ol>
+     *   <li><b>死循环</b>：回退量不能吃掉整个切点，否则 {@code rest} 不缩短。
+     *       用 {@link #MIN_ADVANCE_CHARS} 保证每轮至少前进这么多。</li>
+     *   <li><b>尾碎片</b>：切点之后剩下的本来就不足 {@link #MERGE_FLOOR_TOKENS} 时，
+     *       回退只会让最后一片更短，而短块正是本方案要消灭的东西，此时直接顺接。</li>
+     * </ol>
+     */
+    static int overlapFor(String rest, int cut) {
+        if (cut <= 0 || cut >= rest.length()) {
+            return 0;
+        }
+        if (numTokens(rest.substring(cut)) < MERGE_FLOOR_TOKENS) {
+            return 0;
+        }
+        return Math.min(OVERLAP_CHARS, Math.max(0, cut - MIN_ADVANCE_CHARS));
     }
 
     static int sentenceCut(String text, int tokenLimit) {

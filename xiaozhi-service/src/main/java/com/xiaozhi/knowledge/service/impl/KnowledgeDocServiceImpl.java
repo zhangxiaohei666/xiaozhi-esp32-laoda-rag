@@ -29,9 +29,10 @@ import java.util.Map;
  * <p>2026-11-01 重构要点：
  * <ul>
  *   <li>主键从内容哈希字符串改为自增 BIGINT，{@code insertProcessing} 不再"先删后插"</li>
- *   <li>去重交给唯一索引 {@code uk_owner_hash (userId, contentHash)}，
+ *   <li>去重交给唯一索引 {@code uk_kb_hash (kbId, contentHash)}（2026-12-01 由
+ *       {@code uk_owner_hash} 改来：去重维度从"谁传的"变成"传进哪个库"），
  *       重复插入会抛 {@code DuplicateKeyException}，由编排层转成"更新已有记录"</li>
- *   <li>新增 {@link #findByOwnerAndHash} 与 {@link #resetToProcessing}，
+ *   <li>新增 {@link #findByKbAndHash} 与 {@link #resetToProcessing}，
  *       支持"同一内容重新入库时复用同一个 id"</li>
  * </ul>
  *
@@ -122,11 +123,15 @@ public class KnowledgeDocServiceImpl implements KnowledgeDocService {
         if (chunks == null || chunks.isEmpty()) {
             return;
         }
+        // kbId 以文档账本为准：块表是冗余列，调用方传的可能过期
+        KnowledgeDocDO doc = docMapper.selectById(docId);
+        Long kbId = doc == null ? null : doc.getKbId();
         for (KnowledgeChunkBO chunk : chunks) {
             KnowledgeChunkDO row = new KnowledgeChunkDO();
             // 主键自增，显式置空避免调用方误传
             row.setId(null);
             row.setDocId(docId);
+            row.setKbId(chunk.getKbId() != null ? chunk.getKbId() : kbId);
             row.setChunkIndex(chunk.getChunkIndex());
             row.setHeading(chunk.getHeading());
             row.setCharCount(chunk.getCharCount());
@@ -143,12 +148,12 @@ public class KnowledgeDocServiceImpl implements KnowledgeDocService {
     }
 
     @Override
-    public KnowledgeDocBO findByOwnerAndHash(Integer userId, String contentHash) {
-        if (userId == null || !StringUtils.hasText(contentHash)) {
+    public KnowledgeDocBO findByKbAndHash(Long kbId, String contentHash) {
+        if (kbId == null || !StringUtils.hasText(contentHash)) {
             return null;
         }
         return knowledgeConvert.toBO(docMapper.selectOne(new LambdaQueryWrapper<KnowledgeDocDO>()
-                .eq(KnowledgeDocDO::getUserId, userId)
+                .eq(KnowledgeDocDO::getKbId, kbId)
                 .eq(KnowledgeDocDO::getContentHash, contentHash)
                 .last("LIMIT 1")));
     }
@@ -170,9 +175,12 @@ public class KnowledgeDocServiceImpl implements KnowledgeDocService {
 
     @Override
     public PageResult<KnowledgeDocBO> page(int pageNo, int pageSize,
-                                           String category, String status, String scope, String keyword,
+                                           Long kbId, String category, String status, String scope, String keyword,
                                            Integer ownerUserId) {
         LambdaQueryWrapper<KnowledgeDocDO> qw = new LambdaQueryWrapper<>();
+        if (kbId != null) {
+            qw.eq(KnowledgeDocDO::getKbId, kbId);
+        }
         if (StringUtils.hasText(category)) {
             qw.eq(KnowledgeDocDO::getCategory, category);
         }
@@ -279,6 +287,8 @@ public class KnowledgeDocServiceImpl implements KnowledgeDocService {
     private static KnowledgeDocDO toDO(KnowledgeDocBO bo) {
         KnowledgeDocDO row = new KnowledgeDocDO();
         row.setId(bo.getId());
+        // kbId 为空时落默认库：存量调用方（抓取、导入、老上传）都还没传这个参数
+        row.setKbId(bo.getKbId() == null ? KnowledgeDocBO.DEFAULT_KB_ID : bo.getKbId());
         row.setContentHash(bo.getContentHash());
         row.setHashVersion(bo.getHashVersion());
         row.setTitle(bo.getTitle());

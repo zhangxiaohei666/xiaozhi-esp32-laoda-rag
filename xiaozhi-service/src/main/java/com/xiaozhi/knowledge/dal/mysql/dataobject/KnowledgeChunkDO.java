@@ -29,6 +29,14 @@ public class KnowledgeChunkDO extends BaseDO {
     /** 所属文档 id（= sys_knowledge_doc.id）。 */
     private Long docId;
 
+    /**
+     * 所属知识库（冗余，= sys_knowledge_base.id）。
+     *
+     * <p>为什么冗余：按库过滤块时要先查文档再反推库，多一次查询；
+     * 文档一旦换库（本期不做）这里也要跟着刷，属于已知代价。
+     */
+    private Long kbId;
+
     /** 第几块（从 0 开始）。 */
     private Integer chunkIndex;
 

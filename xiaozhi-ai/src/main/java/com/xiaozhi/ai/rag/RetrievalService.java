@@ -8,6 +8,7 @@ import org.springframework.ai.document.Document;
 import org.springframework.ai.vectorstore.SearchRequest;
 import org.springframework.ai.vectorstore.filter.Filter;
 import org.springframework.ai.vectorstore.filter.FilterExpressionBuilder;
+import org.springframework.beans.factory.ObjectProvider;
 import org.springframework.data.redis.core.StringRedisTemplate;
 import org.springframework.stereotype.Component;
 
@@ -55,6 +56,16 @@ public class RetrievalService {
 
     /** payload 里的可见性字段值：所有人可见（与 sys_knowledge_doc.scope 保持一致） */
     private static final String SCOPE_SHARED = "shared";
+
+    /**
+     * 可见库来源（2026-12-01 加）。**可选注入**：没有实现时退回老的 {@code scope/user_id} 口径。
+     *
+     * <p>为什么用 {@link ObjectProvider} 而不是 {@code @Resource}：单测与离线评估脚本
+     * 不起 Spring 容器、也没有库表，硬依赖会让它们全体报错。取不到就按老口径走，
+     * 行为与改造前逐位一致。
+     */
+    @jakarta.annotation.Resource
+    private ObjectProvider<KbFilterProvider> kbFilterProvider;
 
     /**
      * 单次检索最多向 Qdrant 取多少条。
@@ -282,9 +293,15 @@ public class RetrievalService {
         if (!ragService.isEnabled()) {
             return List.of();
         }
+        // 可见库集合：null=没有库层（老口径）；空=一个都看不到，直接不查
+        List<Long> kbIds = resolveKbIds(userId);
+        if (kbIds != null && kbIds.isEmpty()) {
+            log.info("RAG 检索跳过：用户 {} 没有任何可见知识库", userId);
+            return List.of();
+        }
         // 同义词扩展只在注入链路（retrievalQuery）里做；工具路径原样检索 —— 2026-11-28 决定不做扩展
         String fingerprint = rerankFingerprint(rerankEnabled, rerankModel, rerankRecallK, rerankRecallThreshold, rerankTopK);
-        String cacheKey = cacheKey(query, userId, topK, threshold, fingerprint);
+        String cacheKey = cacheKey(query, userId, topK, threshold, fingerprint, kbIds);
         if (cacheKey != null) {
             try {
                 String cached = stringRedisTemplate.opsForValue().get(cacheKey);
@@ -298,7 +315,7 @@ public class RetrievalService {
                 log.warn("RAG 缓存读取失败（工具路径），直查向量库: {}", brief(e));
             }
         }
-        List<Document> documents = doSearch(query, userId);
+        List<Document> documents = doSearch(query, userId, kbIds);
         if (!documents.isEmpty() && cacheKey != null) {
             try {
                 stringRedisTemplate.opsForValue().set(cacheKey, toCacheJson(documents), CACHE_TTL);
@@ -335,9 +352,14 @@ public class RetrievalService {
         if (query == null || query.isBlank() || !ragService.isEnabled()) {
             return List.of();
         }
+        List<Long> kbIds = resolveKbIds(userId);
+        if (kbIds != null && kbIds.isEmpty()) {
+            log.info("RAG 深度检索跳过：用户 {} 没有任何可见知识库", userId);
+            return List.of();
+        }
         String fingerprint = "deep|" + rerankFingerprint(deepRerankEnabled, rerankModel,
                 deepRecallK, deepRecallThreshold, deepTopK);
-        String cacheKey = cacheKey(query, userId, deepTopK, deepRecallThreshold, fingerprint);
+        String cacheKey = cacheKey(query, userId, deepTopK, deepRecallThreshold, fingerprint, kbIds);
         if (cacheKey != null) {
             try {
                 String cached = stringRedisTemplate.opsForValue().get(cacheKey);
@@ -353,7 +375,7 @@ public class RetrievalService {
             }
         }
         long start = System.nanoTime();
-        List<Document> documents = doSearchDeep(query, userId);
+        List<Document> documents = doSearchDeep(query, userId, kbIds);
         log.info("RAG 深度检索：'{}' 命中 {} 条，耗时 {} ms", briefQ(query), documents.size(), elapsedMs(start));
         if (!documents.isEmpty() && cacheKey != null) {
             try {
@@ -398,9 +420,15 @@ public class RetrievalService {
             log.info("RAG 门控：'{}' 属寒暄/空问，跳过检索", briefQ(question));
             return List.of();
         }
-        // 查询缓存：同一检索词 + userId + topK + 阈值，30 分钟内直接回放
+        // 可见库集合：null=没有库层（老口径）；空=一个都看不到，直接不查
+        List<Long> kbIds = resolveKbIds(userId);
+        if (kbIds != null && kbIds.isEmpty()) {
+            log.info("RAG 检索跳过：用户 {} 没有任何可见知识库", userId);
+            return List.of();
+        }
+        // 查询缓存：同一检索词 + userId + 可见库集合 + topK + 阈值，30 分钟内直接回放
         String fingerprint = rerankFingerprint(rerankEnabled, rerankModel, rerankRecallK, rerankRecallThreshold, rerankTopK);
-        String cacheKey = cacheKey(question, userId, topK, threshold, fingerprint);
+        String cacheKey = cacheKey(question, userId, topK, threshold, fingerprint, kbIds);
         if (cacheKey != null) {
             try {
                 long start = System.nanoTime();
@@ -418,7 +446,7 @@ public class RetrievalService {
             }
         }
         long start = System.nanoTime();
-        List<Document> documents = doSearch(question, userId);
+        List<Document> documents = doSearch(question, userId, kbIds);
         log.info("RAG 实检索：'{}' 命中 {} 条，耗时 {} ms", briefQ(question), documents.size(), elapsedMs(start));
         // 只缓存非空结果：空结果可能来自瞬时故障，缓存它会把"这一轮没查到"放大成 30 分钟
         if (!documents.isEmpty() && cacheKey != null) {
@@ -429,6 +457,40 @@ public class RetrievalService {
             }
         }
         return documents;
+    }
+
+    /**
+     * 解析本次检索可用的库集合。
+     *
+     * @return {@code null} 表示没有库层实现（单测 / 离线脚本），调用方走老口径；
+     *         空列表表示"一个可见库都没有"，调用方<b>必须直接返回空</b>，绝不能当"不过滤"
+     */
+    private List<Long> resolveKbIds(Integer userId) {
+        KbFilterProvider provider = kbFilterProvider == null ? null : kbFilterProvider.getIfAvailable();
+        return provider == null ? null : provider.visibleKbIds(userId);
+    }
+
+    /**
+     * 构造检索过滤表达式。
+     *
+     * <p>两条路：
+     * <ul>
+     *   <li><b>有库层</b>（{@code kbIds != null}）→ {@code kb_id IN (...)}。
+     *       这是 2026-12-01 之后的正路：能看哪些库由库表 + 归属关系算出来，
+     *       文档的私有/公共不再看 payload 里的 {@code scope}（它已降级为冗余展示）</li>
+     *   <li><b>没有库层</b> → 老的 {@code scope='shared' OR user_id=我}，与改造前逐位一致</li>
+     * </ul>
+     *
+     * <p>⚠️ {@code kbIds} 为空时不要调这个方法：{@code IN ()} 在 Qdrant 里虽然是空集，
+     * 但让调用方显式返回空更清楚，也省一次网络往返。
+     */
+    private Filter.Expression buildFilter(FilterExpressionBuilder b, Integer userId, List<Long> kbIds) {
+        if (kbIds != null) {
+            return b.in("kb_id", kbIds.toArray()).build();
+        }
+        return userId == null
+                ? b.eq("scope", SCOPE_SHARED).build()
+                : b.or(b.eq("user_id", userId), b.eq("scope", SCOPE_SHARED)).build();
     }
 
     /**
@@ -445,13 +507,11 @@ public class RetrievalService {
      *       —— 评估 top1 均分口径的锚不动。</li>
      * </ul>
      */
-    private List<Document> doSearch(String question, Integer userId) {
+    private List<Document> doSearch(String question, Integer userId, List<Long> kbIds) {
         try {
             FilterExpressionBuilder b = new FilterExpressionBuilder();
-            // userId 缺失时只给共享资料：绝不退化成"不过滤"
-            Filter.Expression filter = userId == null
-                    ? b.eq("scope", SCOPE_SHARED).build()
-                    : b.or(b.eq("user_id", userId), b.eq("scope", SCOPE_SHARED)).build();
+            // 有库层按 kb_id 过滤；没有则退回 user_id/scope（且 userId 缺失时绝不退化成"不过滤"）
+            Filter.Expression filter = buildFilter(b, userId, kbIds);
 
             if (!rerankEnabled) {
                 // ── 基线路径：与合入前逐位一致（零回归兜底）──
@@ -522,12 +582,10 @@ public class RetrievalService {
      * <p>降级链：重排返回 null（超时/取不到 key/服务端错误）→ 召回原序取 top-k，
      * 与"关掉重排"等价，不把 0.35 的垃圾按分数硬筛（deep 本来就是拿低分候选去精排的）。
      */
-    private List<Document> doSearchDeep(String question, Integer userId) {
+    private List<Document> doSearchDeep(String question, Integer userId, List<Long> kbIds) {
         try {
             FilterExpressionBuilder b = new FilterExpressionBuilder();
-            Filter.Expression filter = userId == null
-                    ? b.eq("scope", SCOPE_SHARED).build()
-                    : b.or(b.eq("user_id", userId), b.eq("scope", SCOPE_SHARED)).build();
+            Filter.Expression filter = buildFilter(b, userId, kbIds);
 
             SearchRequest request = SearchRequest.builder()
                     .query(question)
@@ -944,11 +1002,16 @@ public class RetrievalService {
     // ── 查询缓存（N-04）────────────────────────────────────────────────────
 
     /**
-     * 缓存键：{@code rag:qc:} + SHA-256(检索词|userId|topK|阈值|rerank 指纹)。
+     * 缓存键：{@code rag:qc:} + SHA-256(检索词|userId|可见库集合|topK|阈值|rerank 指纹)。
      *
      * <p>检索词是<b>改写后</b>的 —— "那周日呢"在不同上轮下会改写成不同的检索词，
      * 键跟着变，不会跨上轮串缓存。topK/阈值/rerank 指纹入键：改配置后旧缓存自动失效，
      * 不会拿旧参数的命中充数 —— A/B 切 rerank 开关时尤其关键，串了味评估数据全废。
+     *
+     * <p><b>可见库集合为什么必须入键</b>（2026-12-01）：用户新建一个私有库之后，
+     * 同一句话的正确答案会变（新库里有资料）。不把库集合拼进键，30 分钟内还会回放
+     * "新库不存在时"的旧结果，表现为"刚传的资料搜不到"。{@code kbIds=null} 表示没有库层，
+     * 写 {@code -} 占位，与老键完全不同（升级后老缓存自动失效，不会串味）。
      *
      * <p><b>为什么参数化（2026-11-28）</b>：深度检索的 topK/阈值与常规检索不同，
      * 用实例字段拼键会让两条路径互相回放（deep 命中被常规检索当结果、反之亦然）。
@@ -956,13 +1019,14 @@ public class RetrievalService {
      *
      * @return 生成失败或未装配 Redis（单测传 null）时返回 null，调用方按"无缓存"处理
      */
-    private String cacheKey(String question, Integer userId, int topK, double threshold, String fingerprint) {
+    private String cacheKey(String question, Integer userId, int topK, double threshold,
+                            String fingerprint, List<Long> kbIds) {
         if (stringRedisTemplate == null) {
             return null;
         }
         try {
             String raw = question + "|" + (userId == null ? "-" : userId) + "|" + topK + "|" + threshold
-                    + "|" + fingerprint;
+                    + "|" + fingerprint + "|" + (kbIds == null ? "-" : kbIds);
             return CACHE_KEY_PREFIX + HexFormat.of().formatHex(
                     MessageDigest.getInstance("SHA-256").digest(raw.getBytes(StandardCharsets.UTF_8)));
         } catch (Exception e) {

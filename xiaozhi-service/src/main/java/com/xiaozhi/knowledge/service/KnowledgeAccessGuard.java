@@ -1,9 +1,12 @@
 package com.xiaozhi.knowledge.service;
 
 import cn.dev33.satoken.stp.StpUtil;
+import com.xiaozhi.common.exception.OperationFailedException;
 import com.xiaozhi.common.exception.ResourceNotFoundException;
 import com.xiaozhi.common.exception.UnauthorizedException;
+import com.xiaozhi.common.model.bo.KnowledgeBaseBO;
 import com.xiaozhi.common.model.bo.KnowledgeDocBO;
+import jakarta.annotation.Resource;
 import lombok.extern.slf4j.Slf4j;
 import org.springframework.stereotype.Component;
 
@@ -29,6 +32,16 @@ public class KnowledgeAccessGuard {
     /** Sa-Token 里超级管理员的角色 key（{@code StpInterfaceImpl.ADMIN_ROLE_KEY}） */
     public static final String ADMIN_ROLE_KEY = "admin";
 
+    /**
+     * 库表读取入口。
+     *
+     * <p><b>为什么 Guard 依赖 Service</b>：文档的可见性从 2026-12-01 起由"所属库"决定，
+     * 不再看 {@code doc.scope}（那是冗余展示列）。判权限必须读到库，
+     * 而 {@code KnowledgeBaseService} 不反过来依赖 Guard，是单向的，不会循环。
+     */
+    @Resource
+    private KnowledgeBaseService knowledgeBaseService;
+
     /** 当前登录用户 id。**身份只从会话取，绝不接受前端传参**，否则可伪造。 */
     public Integer currentUserId() {
         return StpUtil.getLoginIdAsInt();
@@ -51,26 +64,105 @@ public class KnowledgeAccessGuard {
     }
 
     /**
-     * 查看某份文档：本人上传的，或共享的，才允许。
+     * 往某个库写资料（上传 / 重建）：库必须存在且启用；普通用户只能写自己的私有库。
      *
-     * <p>无权查看时抛 {@link ResourceNotFoundException} 而不是「无权」——
-     * 返回 404 不会暴露「这个 docId 存在」这一信息。
+     * <p><b>这一条堵的是改造中最危险的那个洞</b>：上传接口一旦接收 {@code kbId}，
+     * 若沿用老的 {@code assertCanCreateScope(scope)}（只看请求里的 scope 字段），
+     * 普通用户把 kbId 指向公共库、scope 传 private，就能把文件塞进公共库。
+     * 现在 scope 不再由请求决定，而是由库决定，所以判断也必须落在库上。
+     *
+     * @throws ResourceNotFoundException 库不存在
+     * @throws OperationFailedException  库已停用
+     * @throws UnauthorizedException     普通用户写公共库，或写别人的私有库
+     */
+    public void assertCanWriteKb(KnowledgeBaseBO kb, Integer userId) {
+        if (kb == null) {
+            throw new ResourceNotFoundException("知识库不存在");
+        }
+        if (!kb.active()) {
+            throw new OperationFailedException("知识库已停用：" + kb.getName());
+        }
+        if (isAdmin()) {
+            return;
+        }
+        if (kb.sharedScope()) {
+            throw new UnauthorizedException("只有管理员可以往公共库上传资料");
+        }
+        if (userId == null || !userId.equals(kb.getOwnerId())) {
+            throw new UnauthorizedException("只能往自己的知识库上传资料");
+        }
+    }
+
+    /**
+     * 能不能看某个库。公共库所有人可见，私有库仅库主。
+     *
+     * <p>无权时抛 404 而不是「无权」，不暴露这个库存在。
+     */
+    public void assertCanSeeKb(KnowledgeBaseBO kb, Integer userId) {
+        if (kb == null) {
+            throw new ResourceNotFoundException("知识库不存在");
+        }
+        if (kb.sharedScope()) {
+            return;
+        }
+        if (userId != null && userId.equals(kb.getOwnerId())) {
+            return;
+        }
+        throw new ResourceNotFoundException("知识库不存在");
+    }
+
+    /**
+     * 管理某个库（改名 / 改切法 / 停用 / 删除）：库主或管理员。
+     *
+     * <p>与 {@link #assertCanWriteKb} 的差别：那个是"往里写资料"，这个是"改库本身"。
+     * 普通用户对自己的私有库两样都有；对公共库两样都没有。
+     */
+    public void assertCanManageKb(KnowledgeBaseBO kb, Integer userId) {
+        if (kb == null) {
+            throw new ResourceNotFoundException("知识库不存在");
+        }
+        if (isAdmin()) {
+            return;
+        }
+        if (kb.sharedScope()) {
+            throw new UnauthorizedException("公共库只有管理员可以修改");
+        }
+        if (userId == null || !userId.equals(kb.getOwnerId())) {
+            throw new UnauthorizedException("只能管理自己的知识库");
+        }
+    }
+
+    /**
+     * 取文档所属的库。文档的 {@code kbId} 为空（理论上不会）或库被删时返回 null。
+     *
+     * <p>每次判权限都查一次库：73 篇的规模下这点开销可以忽略，
+     * 换来的是「改库的 scope 后立刻生效」，不用刷新文档上的冗余列。
+     */
+    public KnowledgeBaseBO kbOf(KnowledgeDocBO doc) {
+        if (doc == null || doc.getKbId() == null) {
+            return null;
+        }
+        return knowledgeBaseService.get(doc.getKbId());
+    }
+
+    /**
+     * 查看某份文档：它所在的库我能看，才允许。
+     *
+     * <p>2026-12-01 改动：以前看 {@code doc.scope}，现在看库 —— 文档上的 scope
+     * 已降级为冗余展示列，改库可见性时不会同步刷 73 行文档。
      */
     public void assertCanSee(KnowledgeDocBO doc, Integer userId) {
         if (doc == null) {
             throw new ResourceNotFoundException("文档不存在");
         }
-        if (KnowledgeDocBO.SCOPE_SHARED.equalsIgnoreCase(doc.getScope())) {
-            return;
-        }
-        if (userId != null && userId.equals(doc.getUserId())) {
-            return;
-        }
-        throw new ResourceNotFoundException("文档不存在");
+        assertCanSeeKb(kbOf(doc), userId);
     }
 
     /**
-     * 删除 / 重试 / 改归属等写操作：本人上传的，或管理员，才允许。
+     * 删除 / 重试 / 改归属等写操作：本人上传的、本人库里的（含别人代传进我的库的），或管理员。
+     *
+     * <p>2026-12-01 加的"本人库里"这条：库主把文件传进自己的库之后，
+     * {@code userId} 记的是当初上传的人；若只认同一个人，库主反而删不掉自己库里的东西。
      */
     public void assertCanModify(KnowledgeDocBO doc, Integer userId) {
         if (doc == null) {
@@ -80,6 +172,10 @@ public class KnowledgeAccessGuard {
             return;
         }
         if (userId != null && userId.equals(doc.getUserId())) {
+            return;
+        }
+        KnowledgeBaseBO kb = kbOf(doc);
+        if (kb != null && !kb.sharedScope() && userId != null && userId.equals(kb.getOwnerId())) {
             return;
         }
         throw new UnauthorizedException("只能操作自己上传的资料");

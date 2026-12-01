@@ -49,8 +49,18 @@ public class KnowledgeDocBO {
     /** 当前内容指纹算法版本。算法变更时自增，存量数据可分批重算。 */
     public static final int HASH_VERSION_CURRENT = 1;
 
+    /** 默认库主键（校园公共资料）。存量 73 篇都挂在这里。 */
+    public static final long DEFAULT_KB_ID = 1L;
+
     /** 主键（身份，永不变）。 */
     private Long id;
+
+    /**
+     * 所属知识库（= sys_knowledge_base.id）。存量全部为 1（默认库）。
+     *
+     * <p>可见性看这个字段指向的库，不看 {@link #scope}；scope 已降级为冗余展示。
+     */
+    private Long kbId;
 
     /** 内容指纹 = sha256(字节数|md5(内容))，只依赖内容。 */
     private String contentHash;

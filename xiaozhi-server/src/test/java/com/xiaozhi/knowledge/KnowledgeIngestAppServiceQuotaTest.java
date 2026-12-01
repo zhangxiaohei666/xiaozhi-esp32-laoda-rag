@@ -12,7 +12,7 @@ import org.springframework.test.util.ReflectionTestUtils;
 import java.nio.charset.StandardCharsets;
 
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
-import static org.mockito.ArgumentMatchers.anyInt;
+import static org.mockito.ArgumentMatchers.anyLong;
 import static org.mockito.ArgumentMatchers.anyString;
 import static org.mockito.Mockito.never;
 import static org.mockito.Mockito.verify;
@@ -47,7 +47,7 @@ class KnowledgeIngestAppServiceQuotaTest {
     @Test
     void rejectsTwentyFirstPrivateDocumentBeforeAnyWrite() {
         when(knowledgeAccessGuard.isAdmin()).thenReturn(false);
-        when(knowledgeDocService.findByOwnerAndHash(anyInt(), anyString())).thenReturn(null);
+        when(knowledgeDocService.findByKbAndHash(anyLong(), anyString())).thenReturn(null);
         when(knowledgeDocService.countPrivateByOwner(USER_ID))
             .thenReturn((long) KnowledgeIngestAppService.MAX_PRIVATE_DOCS);
 

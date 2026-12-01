@@ -19,6 +19,9 @@ public class KnowledgeChunkBO {
     /** 所属文档 id。 */
     private Long docId;
 
+    /** 所属知识库（冗余，= sys_knowledge_base.id）。 */
+    private Long kbId;
+
     /** 第几块（从 0 开始）。 */
     private Integer chunkIndex;
 
