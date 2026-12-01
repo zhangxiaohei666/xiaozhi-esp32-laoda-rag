@@ -86,23 +86,37 @@ public class RetrievalService {
      * <p>配套：超预算不再整条丢弃，改为按 {@link #LOW_SCORE_TEXT_CHARS} 截断保留；
      * 高分块（≥{@link #KEEP_FULL_SCORE}）优先给完整正文。
      */
-    private static final int MAX_CONTEXT_CHARS = 3000;
+    /**
+     * 注入总预算（2026-12-01 阶段 3：字符改 token 口径）。
+     *
+     * <p>原值 3000 <b>字符</b>。按项目自带的 {@link KnowledgeChunker#numTokens} 公式
+     * （{@code ceil(cjk/1.5 + other/4)}），3000 字符纯中文 ≈ 2000 token，故新值取 2000 token。
+     * <b>分配逻辑一字未动</b>：仍是"先到先得、装不下就截断保留、剩余太少才跳过整条"，
+     * 只是尺子从字符换成 token。
+     *
+     * <p>为什么值得换：字符口径对"数字/英文密集"的块严重高估（校历那种 1286 字符只值约 321 token），
+     * 对纯中文又偏松。换 token 后预算与模型真实上下文开销同量纲，A6 标定才有意义。
+     */
+    private static final int MAX_CONTEXT_TOKENS = 2000;
 
     /**
-     * 单块正文封顶：校历整篇 1 块 1286 字，留一点余量。
+     * 单块正文封顶（token）。
      *
-     * <p><b>不再按名次给不同上限</b>（2026-11-30 第二次评测更正）：先按"前 2 条完整、其余 600"
-     * 实现，B1 仍差 1 例 —— 因为 {@code 5-图书馆使用规则} 整篇合成 1 块 692 字，
-     * 排在第 3、4 位时被 600 截掉尾巴，而"5 楼古籍与特藏""遗失物品到 1 楼总服务台登记"
-     * 正好在最后几行。旧切法把这篇切成多块，那部分能单独命中，所以旧版反而答对。
+     * <p>原值 1300 <b>字符</b>；新值 683 token 是方案里定的口径（≈1024 个汉字）。
+     * <b>对当前语料零影响</b>：实测 73 篇 188 块里超 683 token 的块 = 0
+     * （最长那块 1286 字符是数字密集校历，约 321 token），所以这条上限现在不会截断任何一块，
+     * 只是把"什么时候该截"的判据换成了真实单位。
      *
-     * <p>现在<b>每条都给到 {@value #FULL_TEXT_CAP} 字</b>，由 {@link #MAX_CONTEXT_CHARS}
-     * 总预算统一兜底：装不下就截断保留，不整条丢弃。这样任何一条都不会比改造前更短。
+     * <p>每条仍是一律给到上限、由 {@link #MAX_CONTEXT_TOKENS} 总预算兜底，不按名次分级。
      */
-    private static final int FULL_TEXT_CAP = 1300;
+    private static final int FULL_TEXT_CAP_TOKENS = 683;
 
-    /** 剩余预算低于此值就不再新起一条（避免注入一堆只有标题的残条）。 */
-    private static final int MIN_KEEP_CHARS = 80;
+    /**
+     * 剩余预算低于此值就不再新起一条（避免注入一堆只有标题的残条）。
+     *
+     * <p>原值 80 <b>字符</b>，按 1.5 字/token 折算取 53 token，保持与改造前等价的取舍时机。
+     */
+    private static final int MIN_KEEP_TOKENS = 53;
 
     /** URL：http(s):// 或 ftp:// 开头，到空白为止 */
     private static final java.util.regex.Pattern URL_PATTERN =
@@ -699,7 +713,8 @@ public class RetrievalService {
      *   <li><b>清洗成能念出来的文字</b>：资料里的 URL、markdown 分隔线、列表符、表格竖线
      *       都要去掉 —— 这与 {@code role_system_prompt.md} 里"不放链接、不分条"的约束一致。
      *       否则资料自己在违反约束，模型照抄，TTS 会把 URL 逐字母念出来（实测一个 URL 念 30 秒）。</li>
-     *   <li><b>字数预算</b>：超过 {@link #MAX_CONTEXT_CHARS} 就停，不再追加后续命中。
+     *   <li><b>token 预算</b>（2026-12-01 由字符改 token）：超过 {@link #MAX_CONTEXT_TOKENS} 就停，
+     *       不再追加后续命中。
      *       没有上限时 topK=5 × maxPerDoc=2 最多能塞 6,044 字，念完要 25 分钟。</li>
      *   <li><b>不重复拼 URL</b>：原文本体里已经有「原文链接：」，这里不再补「（来源：url）」。
      *       以前两处都拼，同一个 URL 出现两次、念两遍。</li>
@@ -716,11 +731,21 @@ public class RetrievalService {
         if (documents.isEmpty()) {
             return "";
         }
+        // 同篇相邻块的重叠裁剪（2026-12-01 阶段 3）：NAIVE 切法的块带 100 字重叠，
+        // 相邻两块同时召回会把同一段话念两遍、白占预算。必须先剥 heading 再比对（那时才是纯正文），
+        // 否则两块 heading 不同，永远比不到重叠。
+        List<String> bodies = new ArrayList<>(documents.size());
+        for (Document d : documents) {
+            bodies.add(stripLeadingHeading(safeText(d), metaOf(d, "heading", "")));
+        }
+        KnowledgeHitRenderer.trimAdjacentOverlaps(documents, bodies, documents.size());
+
         StringBuilder sb = new StringBuilder();
         int index = 1;
         int skippedByBudget = 0;
         int truncatedByBudget = 0;
-        for (Document document : documents) {
+        for (int di = 0; di < documents.size(); di++) {
+            Document document = documents.get(di);
             String title = metaOf(document, "title", "未命名资料");
             String heading = metaOf(document, "heading", "");
             String category = metaOf(document, "category", "");
@@ -731,26 +756,32 @@ public class RetrievalService {
             if (text.isEmpty()) {
                 continue;
             }
-            // 块正文自带 heading 前缀（withHeading），标题行会再渲染一次 heading，
-            // 不剥掉就会「念两遍 + 预算双算」。实测每条虚高 15~40 字。
-            String body = stripLeadingHeading(text, heading);
+            // 正文用预计算的那份：已剥 heading 前缀、已按相邻块重叠裁过
+            String body = bodies.get(di);
+            if (body.isEmpty()) {
+                continue;
+            }
             // 标题去重：账本 title 形如「通知公告-2026-10-26-关于做好…的通知」，
             // heading 是正文 H1「关于做好…的通知」，title 以 heading 结尾时不再重复渲染。
             boolean headingRedundant = !heading.isBlank()
                     && (title.equals(heading) || title.endsWith(heading));
 
-            // A6：每条都给到 FULL_TEXT_CAP，由总预算统一兜底（装不下截断保留，不整条丢弃）。
-            int want = Math.min(body.length(), FULL_TEXT_CAP);
-            int headerCost = title.length() + (headingRedundant ? 0 : heading.length())
-                    + category.length() + publishDate.length() + 16;
-            int room = MAX_CONTEXT_CHARS - sb.length() - headerCost;
-            if (room < MIN_KEEP_CHARS) {
+            // A6（2026-12-01 改 token 口径）：每条给到 FULL_TEXT_CAP_TOKENS，由总预算统一兜底
+            // （装不下截断保留，不整条丢弃）。分配逻辑与改前逐行一致，只是尺子从字符换成 token。
+            int capChars = KnowledgeChunker.charWindow(body, FULL_TEXT_CAP_TOKENS);
+            int want = Math.min(body.length(), capChars);
+            int headerTokens = KnowledgeChunker.numTokens(title)
+                    + (headingRedundant ? 0 : KnowledgeChunker.numTokens(heading))
+                    + KnowledgeChunker.numTokens(category)
+                    + KnowledgeChunker.numTokens(publishDate) + 16;
+            int room = MAX_CONTEXT_TOKENS - KnowledgeChunker.numTokens(sb.toString()) - headerTokens;
+            if (room < MIN_KEEP_TOKENS) {
                 skippedByBudget++;
                 continue;
             }
-            boolean truncated = want > room;
-            String shown = body.substring(0, Math.min(want, room));
-            if (truncated || shown.length() < body.length()) {
+            int cut = Math.min(want, KnowledgeChunker.charWindow(body, room));
+            String shown = body.substring(0, Math.max(0, cut));
+            if (shown.length() < body.length()) {
                 truncatedByBudget++;
             }
 
@@ -776,7 +807,7 @@ public class RetrievalService {
         log.debug("RAG 参考资料：命中 {} 条，采用 {} 条，{} 字符{}{}",
                 documents.size(), index - 1, context.length(),
                 truncatedByBudget > 0 ? "，截断 " + truncatedByBudget + " 条" : "",
-                skippedByBudget > 0 ? "，因超 " + MAX_CONTEXT_CHARS + " 字上限跳过 " + skippedByBudget + " 条" : "");
+                skippedByBudget > 0 ? "，因超 " + MAX_CONTEXT_TOKENS + " token 预算跳过 " + skippedByBudget + " 条" : "");
         return context;
     }
 

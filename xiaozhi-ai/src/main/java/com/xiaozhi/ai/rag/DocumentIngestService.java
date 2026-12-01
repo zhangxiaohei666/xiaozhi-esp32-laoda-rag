@@ -1,6 +1,7 @@
 package com.xiaozhi.ai.rag;
 
 import com.xiaozhi.common.config.RagProperties;
+import jakarta.annotation.PostConstruct;
 import lombok.extern.slf4j.Slf4j;
 import org.apache.tika.metadata.Metadata;
 import org.apache.tika.parser.AutoDetectParser;
@@ -47,6 +48,28 @@ import java.util.regex.Pattern;
 @Slf4j
 @Component
 public class DocumentIngestService {
+
+    /**
+     * 当前正在切块的文档名，只给硬切告警拼日志用。
+     *
+     * <p>用 ThreadLocal 是因为切块器是静态方法、拿不到实例上下文；切完立刻 remove，
+     * 防止线程池复用把上一份文档的名字带进下一篇的告警里。
+     */
+    private static final ThreadLocal<String> CHUNK_LABEL = new ThreadLocal<>();
+
+    /**
+     * 把切块器的硬切观测接到本类的日志上（2026-12-01 阶段 3）。
+     *
+     * <p>切块器不引日志依赖（审计脚本要直接 javac 它），所以由这里注入回调。
+     * 正常情况下这条 warn 一次都不该出现；出现即说明有"超长无句末标点"的文档被硬断在半句上。
+     */
+    @PostConstruct
+    void bridgeChunkWarning() {
+        KnowledgeChunker.setHardSplitWatcher(msg -> {
+            String label = CHUNK_LABEL.get();
+            log.warn("【切块告警·硬切】{} —— {}", label == null ? "(未知文档)" : label, msg);
+        });
+    }
 
     /**
      * 单文档规模闸（2026-11-30 M1）。
@@ -315,7 +338,13 @@ public class DocumentIngestService {
         }
 
         // ② 切块（委托 KnowledgeChunker：按库的 chunkMethod 选切法，AUTO 走老路径）
-        List<Chunk> chunks = split(text, stripExtension(fileName), opts.chunkMethodOrDefault());
+        List<Chunk> chunks;
+        CHUNK_LABEL.set(fileName);
+        try {
+            chunks = split(text, stripExtension(fileName), opts.chunkMethodOrDefault());
+        } finally {
+            CHUNK_LABEL.remove();
+        }
         if (chunks.isEmpty()) {
             throw new IllegalStateException("切块结果为空");
         }

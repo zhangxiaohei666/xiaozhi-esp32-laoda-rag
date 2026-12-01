@@ -3,6 +3,7 @@ package com.xiaozhi.ai.rag;
 import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.List;
+import java.util.function.Consumer;
 import java.util.regex.Matcher;
 import java.util.regex.Pattern;
 
@@ -42,6 +43,24 @@ import java.util.regex.Pattern;
  * <p><b>纯 JDK</b>：不依赖 Spring / slf4j，可单独 javac 编出来对一目录 md 跑离线体检。
  */
 public final class KnowledgeChunker {
+
+    /**
+     * 硬切观测回调（2026-12-01 阶段 3）。
+     *
+     * <p><b>为什么不直接用日志</b>：本类是纯静态工具，{@code .run\tmp} 下的审计脚本会
+     * 直接 {@code javac KnowledgeChunker.java} 编译运行，那条链路没有 lombok/slf4j 的 jar。
+     * 一旦引入日志依赖，所有审计工具当场编译失败（等于把验证手段砸掉）。
+     * 所以这里只留一个回调口，由上层（{@link DocumentIngestService}）注入日志实现；
+     * 没人注入时是空操作，行为与加这个字段之前逐位一致。
+     *
+     * <p>线程安全：只在上层启动时写一次，之后只读，用 volatile 足够。
+     */
+    private static volatile Consumer<String> hardSplitWatcher = msg -> { };
+
+    /** 注入硬切观测回调；传 null 等于关掉。 */
+    public static void setHardSplitWatcher(Consumer<String> watcher) {
+        hardSplitWatcher = watcher == null ? msg -> { } : watcher;
+    }
 
     // ---------------------------------------------------------------- 参数（RAGFlow 口径）
 
@@ -1134,7 +1153,9 @@ public final class KnowledgeChunker {
     static List<String> hardSplit(String text, int tokenLimit) {
         List<String> out = new ArrayList<>();
         String rest = text;
+        int cuts = 0;
         while (numTokens(rest) > tokenLimit) {
+            cuts++;
             int cut = sentenceCut(rest, tokenLimit);
             String piece = rest.substring(0, cut).trim();
             if (!piece.isEmpty()) {
@@ -1145,6 +1166,17 @@ public final class KnowledgeChunker {
         }
         if (!rest.isEmpty()) {
             out.add(rest);
+        }
+        // 观测点：正常情况下这段一次都不该进（当前语料最长无标点片段 297 字，离阈值很远）。
+        // 一旦报警说明来了"超长无句末标点"的坏文档，块会被动断在半句上，需要人看。
+        if (cuts > 0) {
+            int[] lens = new int[out.size()];
+            for (int i = 0; i < out.size(); i++) {
+                lens[i] = out.get(i).length();
+            }
+            hardSplitWatcher.accept(String.format(
+                    "硬切 %d 刀：原文 %d 字 → %d 片 %s，上限 %d token",
+                    cuts, text.length(), out.size(), Arrays.toString(lens), tokenLimit));
         }
         return out;
     }
@@ -1183,7 +1215,14 @@ public final class KnowledgeChunker {
     }
 
     /** token 预算换算成字符窗口（按实际中英混排逐字符累加）。 */
-    private static int charWindow(String text, int tokenLimit) {
+    /**
+     * token 上限换算成字符位置：返回"前 k 个字符的 token 数仍不超过 tokenLimit"的最大 k。
+     *
+     * <p>2026-12-01 阶段 3 起对外可见（原 private）：注入侧预算从字符改 token 后，
+     * {@code RetrievalService} 需要把"还能放多少 token"翻译成"能切多少字"。
+     * 与 {@link #numTokens} 用同一套公式，两处口径不会漂。
+     */
+    public static int charWindow(String text, int tokenLimit) {
         int cjk = 0;
         int other = 0;
         for (int i = 0; i < text.length(); i++) {
