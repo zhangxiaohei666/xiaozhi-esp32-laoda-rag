@@ -62,6 +62,23 @@ public final class KnowledgeChunker {
         hardSplitWatcher = watcher == null ? msg -> { } : watcher;
     }
 
+    /**
+     * 分类贴边观测回调（2026-12-02，方案 P2-1）。
+     *
+     * <p><b>为什么又是一个回调</b>：与 {@link #hardSplitWatcher} 同一个理由 ——
+     * 本类不能依赖日志框架，否则离线审计脚本当场编译失败。
+     *
+     * <p><b>什么叫贴边</b>：某一类的计数达到阈值的 75%（表格行 ≥6 / 条款 ≥4 / 问号行 ≥6）。
+     * 差一点就改判，而改判会换掉整套切法 —— 这就是 P2-1 说的"硬悬崖"。
+     * 这里只记录，不干预判定。
+     */
+    private static volatile Consumer<String> nearBoundaryWatcher = msg -> { };
+
+    /** 注入分类贴边观测回调；传 null 等于关掉。 */
+    public static void setNearBoundaryWatcher(Consumer<String> watcher) {
+        nearBoundaryWatcher = watcher == null ? msg -> { } : watcher;
+    }
+
     // ---------------------------------------------------------------- 参数（RAGFlow 口径）
 
     /**
@@ -723,19 +740,64 @@ public final class KnowledgeChunker {
                 questions++;
             }
         }
-        if (tableRows >= 8 && (hasTableSeparator || tabRows >= 8)) {
-            return DocType.TABLE;
+        DocType type;
+        if (tableRows >= TABLE_ROWS_THRESHOLD && (hasTableSeparator || tabRows >= TABLE_ROWS_THRESHOLD)) {
+            type = DocType.TABLE;
+        } else if (articles >= ARTICLE_ROWS_THRESHOLD) {
+            type = DocType.LAW;
+        } else if (questions >= QUESTION_ROWS_THRESHOLD) {
+            type = DocType.QA;
+        } else if (numTokens(text) <= ONE_MAX_TOKENS) {
+            type = DocType.ONE;
+        } else {
+            type = DocType.GENERAL;
         }
-        if (articles >= 5) {
-            return DocType.LAW;
+        reportNearBoundary(text, tableRows, articles, questions, type);
+        return type;
+    }
+
+    /** 表格行阈值（{@code classify} 判 TABLE 用，也用于贴边计算）。 */
+    static final int TABLE_ROWS_THRESHOLD = 8;
+    /** 「第X条」行阈值（判 LAW 用）。 */
+    static final int ARTICLE_ROWS_THRESHOLD = 5;
+    /** 问号结尾行阈值（判 QA 用）。 */
+    static final int QUESTION_ROWS_THRESHOLD = 8;
+    /** 贴边下界 = 阈值 × 75%：表格 6 / 条款 4（3.75 向上取整）/ 问号 6。 */
+    private static final double NEAR_BOUNDARY_RATIO = 0.75;
+    /** 贴边上界 = 阈值 × 150%：超过它说明判据"远远满足"，不叫贴边，报了只是噪音。 */
+    private static final double NEAR_BOUNDARY_CEILING = 1.5;
+
+    /**
+     * 分类贴边观测（P2-1）：判据计数落在阈值附近的窄带里，才有观测价值。
+     *
+     * <p>只打观测，<b>不改任何判定</b>。意义在于：一个文档从 LAW 掉进 GENERAL，
+     * 切法会整套换掉，而现在这件事是完全静默的 —— 补料后哪天变的没人知道。
+     *
+     * <p><b>为什么要有上界</b>（2026-12-02）：第一版只判下界，结果"条款=17、阈值=5"
+     * 也报贴边——那是远远满足判据，判定毫不含糊，报出来纯属噪音。真正的贴边是
+     * "差一点没够着"或"刚够着一两行"，所以取 [75%, 150%) 这个窄带。
+     *
+     * @param type 最终判定结果，一并打进日志，便于对照
+     */
+    private static void reportNearBoundary(String text, int tableRows, int articles, int questions, DocType type) {
+        boolean nearTable = inNearBand(tableRows, TABLE_ROWS_THRESHOLD);
+        boolean nearLaw = inNearBand(articles, ARTICLE_ROWS_THRESHOLD);
+        boolean nearQa = inNearBand(questions, QUESTION_ROWS_THRESHOLD);
+        if (!nearTable && !nearLaw && !nearQa) {
+            return;
         }
-        if (questions >= 8) {
-            return DocType.QA;
-        }
-        if (numTokens(text) <= ONE_MAX_TOKENS) {
-            return DocType.ONE;
-        }
-        return DocType.GENERAL;
+        nearBoundaryWatcher.accept(String.format(
+                "分类贴边：表格行=%d(阈%d) 条款=%d(阈%d) 问号行=%d(阈%d) → 判为 %s，共 %d 字",
+                tableRows, TABLE_ROWS_THRESHOLD,
+                articles, ARTICLE_ROWS_THRESHOLD,
+                questions, QUESTION_ROWS_THRESHOLD,
+                type, text.length()));
+    }
+
+    /** 计数是否落在 [75%×阈, 150%×阈) 的窄带里。 */
+    private static boolean inNearBand(int count, int threshold) {
+        return count >= Math.ceil(threshold * NEAR_BOUNDARY_RATIO)
+                && count < Math.ceil(threshold * NEAR_BOUNDARY_CEILING);
     }
 
     static String titleOf(String text, String fallbackTitle) {

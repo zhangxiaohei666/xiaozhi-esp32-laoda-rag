@@ -69,6 +69,12 @@ public class DocumentIngestService {
             String label = CHUNK_LABEL.get();
             log.warn("【切块告警·硬切】{} —— {}", label == null ? "(未知文档)" : label, msg);
         });
+        // 分类贴边（P2-1）：只记录，不改判定。等宽阈值线，一根日志就能看出
+        // "这篇差点被判成 LAW/TABLE/QA"，补料后静默换切法的情况从此有痕迹。
+        KnowledgeChunker.setNearBoundaryWatcher(msg -> {
+            String label = CHUNK_LABEL.get();
+            log.info("【切块告警·贴边】{} —— {}", label == null ? "(未知文档)" : label, msg);
+        });
     }
 
     /**
