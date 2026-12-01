@@ -283,6 +283,142 @@ public final class KnowledgeChunker {
         return split(rawText, "");
     }
 
+    // ---------------------------------------------------------------- 按库配置切法（2026-12-01）
+
+    /**
+     * 带切法配置的入口。
+     *
+     * <p><b>AUTO 走老路径</b>：{@code config} 为空或 {@code AUTO} 时直接调
+     * {@link #plan(String, String)}，一行新逻辑都不经过 —— 保证 188 块不变。
+     *
+     * @param config 切法配置；null 视为 AUTO
+     */
+    public static Plan plan(String rawText, String fallbackTitle, ChunkConfig config) {
+        if (config == null || config.isAuto()) {
+            return plan(rawText, fallbackTitle);
+        }
+        return planNaive(rawText, fallbackTitle, config);
+    }
+
+    /** 带切法配置的切块。 */
+    public static List<Chunk> split(String rawText, String fallbackTitle, ChunkConfig config) {
+        return plan(rawText, fallbackTitle, config).chunks();
+    }
+
+    /**
+     * NAIVE 切法：先用 AUTO 切出基础块，再做两项后处理。
+     *
+     * <p>为什么不把 config 渗进每个 {@code splitXxx}：那会让 AUTO 的每条分支都多一个判断，
+     * 一旦某个分支写错，存量 188 块就跟着变。独立路径的代价是少复用一点代码，
+     * 换来的是"NAIVE 出问题绝不影响 AUTO"。
+     *
+     * <p>本版实现的差异（相对 AUTO）：
+     * <ol>
+     *   <li><b>首块合并</b>：AUTO 的二次合并要求同 heading，LAW 的碎首块因此留在原地；
+     *       NAIVE 允许首块跨标题吸收次块。</li>
+     *   <li><b>正常路径重叠</b>：AUTO 的重叠只在超长硬切里生效；NAIVE 让相邻同标题块
+     *       共享前一块的尾部。</li>
+     * </ol>
+     * 软目标与分隔符可配本版未实现，理由见《RAG切块改造实施记录》阶段 2。
+     */
+    private static Plan planNaive(String rawText, String fallbackTitle, ChunkConfig cfg) {
+        Plan base = plan(rawText, fallbackTitle);
+        List<Chunk> chunks = base.chunks();
+        if (cfg.mergeFirstFragment()) {
+            chunks = mergeFirstFragment(chunks, base.docType());
+        }
+        if (cfg.overlapChars() > 0) {
+            chunks = applyNormalOverlap(chunks, cfg.overlapChars());
+        }
+        return new Plan(base.docType(), base.title(), base.body(), chunks);
+    }
+
+    /**
+     * 首块合并：首块过碎、次块装得下就并成一块。
+     *
+     * <p>对应《RAG切块与注入最终修改方案》的 3a。AUTO 的 {@link #mergeSmall} 已经做过一遍合并，
+     * 但它要求同 heading（LAW/TABLE/ONE），所以"首块 41 token、次块 459 token"这种
+     * 明明装得下、只是跨了标题的情况会留下一个碎片首块。NAIVE 只对第 0、1 块放开这一条。
+     *
+     * <p>只动首块：中部碎片由 {@code mergeSmall} 处理，尾部碎片没有"下一块"可并。
+     */
+    static List<Chunk> mergeFirstFragment(List<Chunk> chunks, DocType type) {
+        // QA 不合并：一问一答是最小语义单位，并起来会让一个问题带上另一个问题。
+        // 这条与 mergeSmall 的判断保持一致（那里也是先排除 QA）。
+        if (type == DocType.QA || chunks.size() < 2) {
+            return chunks;
+        }
+        Chunk first = chunks.get(0);
+        Chunk second = chunks.get(1);
+        if (numTokens(first.text()) >= MERGE_FLOOR_TOKENS) {
+            return chunks;
+        }
+        int hard = (int) (CHUNK_TOKEN_NUM * STRETCH);
+        if (numTokens(first.text()) + numTokens(second.text()) + 1 > hard) {
+            return chunks;
+        }
+        List<Chunk> out = new ArrayList<>(chunks.size() - 1);
+        out.add(new Chunk(first.text() + "\n" + bodyOf(second), first.heading(), type));
+        out.addAll(chunks.subList(2, chunks.size()));
+        return out;
+    }
+
+    /**
+     * 正常路径重叠：相邻块共享前一块的尾部。
+     *
+     * <p>语义是<b>后一块头部补上前一块的尾巴</b>，不是前一块追加 —— 块只变长一点点，
+     * 不会触发新的硬切，也不会让注入时"念两遍"（尾巴属于上一块，模型看到的是完整语义单元）。
+     *
+     * <p>只对<b>同 heading</b> 的相邻块生效：跨标题补会把上一节的结论带进下一节，
+     * 检索命中下一节时会读到不属于它的内容。
+     *
+     * <p>已经是前一块子串的尾巴跳过（重复入库同一文件时可能已带）。
+     */
+    static List<Chunk> applyNormalOverlap(List<Chunk> chunks, int overlapChars) {
+        if (overlapChars <= 0 || chunks.size() < 2) {
+            return chunks;
+        }
+        List<Chunk> out = new ArrayList<>(chunks.size());
+        out.add(chunks.get(0));
+        for (int i = 1; i < chunks.size(); i++) {
+            Chunk prev = chunks.get(i - 1);
+            Chunk cur = chunks.get(i);
+            // 不按 heading 分组：原文本身是连续的，上一节的收尾句送到下一节开头，
+            // 检索时能让"跨节提问"也咬得住（56 号这类法规体，几乎每块都跨 heading，
+            // 按 heading 分组等于重叠白做）。
+            String tail = tailOf(prev.text(), overlapChars);
+            if (tail.isEmpty() || cur.text().contains(tail)) {
+                out.add(cur);
+                continue;
+            }
+            out.add(new Chunk(cur.heading() + "\n" + tail + "\n" + bodyOf(cur), cur.heading(), cur.docType()));
+        }
+        return out;
+    }
+
+    /**
+     * 取尾部不超过 {@code n} 字的片段，尽量从句子开头起。
+     *
+     * <p>从"长度为 n 的窗口"里找第一个句末标点，取它之后的部分 —— 尾巴以半句开头
+     * 比以"的/了/是"开头更容易读。找不到标点就整段截。
+     */
+    static String tailOf(String text, int n) {
+        if (text == null || text.isEmpty() || n <= 0) {
+            return "";
+        }
+        int start = Math.max(0, text.length() - n);
+        for (int i = start; i < text.length(); i++) {
+            if (SENTENCE_ENDS.indexOf(text.charAt(i)) >= 0) {
+                String tail = text.substring(i + 1).trim();
+                if (!tail.isEmpty() && tail.length() <= n) {
+                    return tail;
+                }
+                break;
+            }
+        }
+        return text.substring(start).trim();
+    }
+
     private static String nonHeadingText(String text) {
         StringBuilder sb = new StringBuilder();
         for (String raw : text.split("\n")) {

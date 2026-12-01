@@ -196,9 +196,12 @@ public class KnowledgeIngestAppService {
         }
 
         // ⑥ 解析 → 切块 → 向量化 → 写 Qdrant
+        //    2026-12-01：切法跟着库走。库的 chunkMethod 决定用 AUTO 还是 NAIVE，
+        //    这是"切法挂在库上"的开关点——在此之前该字段只存不读。
         DocumentIngestService.IngestOptions options = new DocumentIngestService.IngestOptions(
                 docId, contentHash, storedPath,
-                request.getUrl(), userId, scope, request.getCategory(), request.getPublishDate(), kbId);
+                request.getUrl(), userId, scope, request.getCategory(), request.getPublishDate(), kbId,
+                kb.getChunkMethod());
         DocumentIngestService.IngestResult result;
         try {
             result = documentIngestService.ingest(fileName, content, options);
@@ -284,11 +287,17 @@ public class KnowledgeIngestAppService {
         //    后果是**重建一篇私人库（kb-2）的文档时，payload 里的 kb_id 被写成 1**，
         //    那篇私人资料的分块就变成公共库的分块，所有用户都能检索到 —— 直接泄露。
         //    重建必须显式带上 doc.getKbId()，不能依赖默认值。
+        //
+        // 切法同理：重建要按**文档所属库**的 chunkMethod 切，不能按默认库。
+        // 库被删或查不到时传 null（切块器按 AUTO 处理），不会因缺库而失败。
+        long docKbId = doc.getKbId() == null ? KnowledgeDocBO.DEFAULT_KB_ID : doc.getKbId();
+        KnowledgeBaseBO docKb = knowledgeBaseService.get(docKbId);
+        String chunkMethod = docKb == null ? null : docKb.getChunkMethod();
         DocumentIngestService.IngestOptions options = new DocumentIngestService.IngestOptions(
                 docId, doc.getContentHash(), filePath,
                 doc.getUrl(), doc.getUserId(), doc.getScope(), doc.getCategory(),
                 doc.getPublishDate() == null ? null : doc.getPublishDate().toString(),
-                doc.getKbId() == null ? KnowledgeDocBO.DEFAULT_KB_ID : doc.getKbId());
+                docKbId, chunkMethod);
 
         long begin = System.currentTimeMillis();
         DocumentIngestService.IngestResult result;

@@ -187,27 +187,43 @@ public class DocumentIngestService {
      */
     public record IngestOptions(Long docId, String contentHash, String storedPath, String sourceUrl,
                                 Integer userId, String scope, String category, String publishDate,
-                                Long kbId) {
+                                Long kbId, String chunkMethod) {
 
-        /** 抓取器/批量导入的便捷构造：无指纹、不落盘、共享可见、落默认库。 */
+        /** 抓取器/批量导入的便捷构造：无指纹、不落盘、共享可见、落默认库、老切法。 */
         public static IngestOptions of(String sourceUrl, Integer userId) {
-            return new IngestOptions(null, null, null, sourceUrl, userId, "shared", null, null, 1L);
+            return new IngestOptions(null, null, null, sourceUrl, userId, "shared", null, null, 1L, "AUTO");
         }
 
         /**
-         * 兼容构造：不带 kbId 的老调用方自动落默认库。
+         * 兼容构造：不带切法，按 AUTO 处理。
+         *
+         * <p>2026-12-01 加切法字段后保留它，让"不关心切法"的调用方（抓取器、批量导入）
+         * 不必逐处补参数；需要按库切法的上传/重建请用 10 参构造。
+         */
+        public IngestOptions(Long docId, String contentHash, String storedPath, String sourceUrl,
+                             Integer userId, String scope, String category, String publishDate, Long kbId) {
+            this(docId, contentHash, storedPath, sourceUrl, userId, scope, category, publishDate, kbId, "AUTO");
+        }
+
+        /**
+         * 兼容构造：不带 kbId 与切法的老调用方，自动落默认库 + 老切法。
          *
          * <p>保留它是为了让 {@code DocumentIngestService} 的签名改动不外溢到每个调用点；
-         * 真正需要按库入库的地方请用 9 参构造，否则资料会被静默塞进默认库。
+         * 真正需要按库入库的地方请用 10 参构造，否则资料会被静默塞进默认库。
          */
         public IngestOptions(Long docId, String contentHash, String storedPath, String sourceUrl,
                              Integer userId, String scope, String category, String publishDate) {
-            this(docId, contentHash, storedPath, sourceUrl, userId, scope, category, publishDate, 1L);
+            this(docId, contentHash, storedPath, sourceUrl, userId, scope, category, publishDate, 1L, "AUTO");
         }
 
         /** 实际写进 payload 的库号：null 兜底成默认库。 */
         public long kbIdOrDefault() {
             return kbId == null ? 1L : kbId;
+        }
+
+        /** 实际使用的切法：null/空兜底成 AUTO。 */
+        public String chunkMethodOrDefault() {
+            return chunkMethod == null || chunkMethod.isBlank() ? "AUTO" : chunkMethod;
         }
     }
 
@@ -298,8 +314,8 @@ public class DocumentIngestService {
             log.info("   [trace] 原文前 300 字: {}", preview(text, 300));
         }
 
-        // ② 切块（委托 KnowledgeChunker：五种切法自动路由，标题不作切点）
-        List<Chunk> chunks = split(text, stripExtension(fileName));
+        // ② 切块（委托 KnowledgeChunker：按库的 chunkMethod 选切法，AUTO 走老路径）
+        List<Chunk> chunks = split(text, stripExtension(fileName), opts.chunkMethodOrDefault());
         if (chunks.isEmpty()) {
             throw new IllegalStateException("切块结果为空");
         }
@@ -358,7 +374,12 @@ public class DocumentIngestService {
             metadata.put("scope", scope);
             // 所属知识库。检索时必须按它过滤（用户能看的库集合），
             // 没有这个字段的老点会被迁移脚本补上，补不上的要重建。
-            metadata.put("kb_id", opts.kbIdOrDefault());
+            // ⚠️ 必须转 int，不能直接放 long：Spring AI 的 QdrantVectorStore 把 payload 值转 proto 时
+            // 只认 Integer/Double/Boolean/String，Long 会掉进"其它一律 String.valueOf"的兜底，
+            // 于是 kb_id 在 Qdrant 里变成字符串 "2"，而检索侧 b.in("kb_id", List<Long>) 是数字过滤，
+            // 匹配不上 —— 表现为"新上传/重建的文档搜不到"（2026-12-01 实测踩到，71 篇存量因为是
+            // 迁移脚本 set_payload 补的数字才没暴露）。user_id、chunk_index 本来就是 int，所以正常。
+            metadata.put("kb_id", (int) opts.kbIdOrDefault());
             metadata.put("updated_at", updatedAt);
             metadata.put("user_id", ownerId);
             metadata.put("chunk_index", i);
@@ -450,16 +471,26 @@ public class DocumentIngestService {
         return split(text, "");
     }
 
-    /** 带兜底标题的切块（文件名去扩展名后传入，正文没有 H1 时用它）。 */
+    /** 带兜底标题的切块（文件名去扩展名后传入，正文没有 H1 时用它）。老切法。 */
     static List<Chunk> split(String text, String fallbackTitle) {
-        KnowledgeChunker.Plan plan = KnowledgeChunker.plan(text, fallbackTitle);
+        return split(text, fallbackTitle, null);
+    }
+
+    /**
+     * 带切法名的切块（2026-12-01 加）。
+     *
+     * <p>{@code chunkMethod} 为 null / AUTO 时走 {@link KnowledgeChunker#plan(String, String)} 老路径；
+     * NAIVE 走 {@code plan(text, title, ChunkConfig.NAIVE)}。
+     */
+    static List<Chunk> split(String text, String fallbackTitle, String chunkMethod) {
+        KnowledgeChunker.Plan plan = KnowledgeChunker.plan(text, fallbackTitle, ChunkConfig.of(chunkMethod));
         List<Chunk> out = new ArrayList<>(plan.chunks().size());
         for (KnowledgeChunker.Chunk c : plan.chunks()) {
             out.add(new Chunk(c.text(), c.heading(), c.docType().name()));
         }
         if (traceEnabled) {
-            log.info("   [trace] 切块器判定类型={}，标题={}，共 {} 块",
-                    plan.docType(), plan.title(), out.size());
+            log.info("   [trace] 切块器判定类型={}，切法={}，标题={}，共 {} 块",
+                    plan.docType(), ChunkConfig.of(chunkMethod).method(), plan.title(), out.size());
         }
         return out;
     }
