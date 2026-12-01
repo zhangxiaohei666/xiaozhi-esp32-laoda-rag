@@ -38,9 +38,13 @@ public interface KnowledgeBaseService {
     KnowledgeBaseBO getOrCreatePrivate(Integer ownerId);
 
     /**
-     * 当前用户能看到的库列表（只含 {@code enabled=1}）。
+     * 我能看到的库列表（<b>含停用库</b>）。库管理、上传下拉、账本统计都用它。
      *
-     * <p>管理员 = 全部启用库；普通用户 = 所有公共库 + 自己名下的库。
+     * <p>管理员 = 全部库；普通用户 = 所有公共库 + 自己名下的库。
+     *
+     * <p><b>不过滤 {@code enabled}</b>：停用只是"不参与检索"，不是"从我眼前消失"。
+     * 若过滤掉，库主再也看不到自己停用的库，也就没法把它重新启用。
+     * 每条带 {@code enabled}，由调用方决定是否置灰、是否允许选中。
      *
      * @param userId 当前用户；{@code null} 时只返回公共库（fail-closed）
      * @param admin  是否管理员
@@ -48,12 +52,37 @@ public interface KnowledgeBaseService {
     List<KnowledgeBaseBO> listVisible(Integer userId, boolean admin);
 
     /**
-     * 当前用户检索时可用的库号列表（只含 {@code enabled=1}）。
+     * 我能检索的库号（<b>只含 {@code enabled=1}</b>）。<b>检索侧唯一入口</b>。
+     *
+     * <p>与 {@link #listVisible} 的差别就是剔除停用库：停用库里的资料不该被搜出来，
+     * 但账本里仍然存在、仍然能管理。这是本项目唯一需要区分两个口径的地方。
      *
      * <p><b>可能为空</b>。调用方必须把空列表当"什么都查不到"处理，
      * 绝不能让它退化成"不过滤"——那等于把全库放开。
      */
     List<Long> visibleKbIds(Integer userId, boolean admin);
+
+    /**
+     * 账本口径的可见库号（<b>含停用库</b>）。
+     *
+     * <p>给文档列表 / 统计 / 归类用：这些地方看的是"账本里有什么"。
+     * 停用库的资料还在账本里，必须数得到、看得见、删得掉。
+     *
+     * <p><b>必须与 {@link #visibleKbIds} 分开</b>：合成一个口径只有两种结果——
+     * 要么停用的库看不见、没法重新启用；要么停用库的资料还能被搜出来。
+     */
+    List<Long> visibleKbIdsIncludeDisabled(Integer userId, boolean admin);
+
+    /**
+     * 某人名下的私有库号（<b>不分启用状态</b>）。只给上传配额用。
+     *
+     * <p><b>为什么要含停用的库</b>：配额如果只数启用库，用户就能
+     * "建库 → 传满 → 停用 → 再建库"绕过上限。停用的库仍占着磁盘和向量，
+     * 理应继续占额度。
+     *
+     * @param ownerId 为 null 时返回空列表
+     */
+    List<Long> privateKbIdsOf(Integer ownerId);
 
     /**
      * 建库，自增主键回填到入参 {@code id}。

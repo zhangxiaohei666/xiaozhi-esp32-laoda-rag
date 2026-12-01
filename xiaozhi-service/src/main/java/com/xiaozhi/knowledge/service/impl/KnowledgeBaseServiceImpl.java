@@ -98,8 +98,31 @@ public class KnowledgeBaseServiceImpl implements KnowledgeBaseService {
 
     @Override
     public List<KnowledgeBaseBO> listVisible(Integer userId, boolean admin) {
+        return selectVisible(userId, admin, false);
+    }
+
+    @Override
+    public List<Long> visibleKbIds(Integer userId, boolean admin) {
+        // 检索口径：只含启用库。停用库的资料不能被搜出来
+        return selectVisible(userId, admin, true).stream().map(KnowledgeBaseBO::getId).toList();
+    }
+
+    @Override
+    public List<Long> visibleKbIdsIncludeDisabled(Integer userId, boolean admin) {
+        // 账本口径：含停用库。资料还在，只是不参与检索
+        return selectVisible(userId, admin, false).stream().map(KnowledgeBaseBO::getId).toList();
+    }
+
+    /**
+     * 「我能看到的库」的公共查询。
+     *
+     * @param onlyEnabled true = 检索口径（剔除停用库）；false = 账本口径（含停用库）
+     */
+    private List<KnowledgeBaseBO> selectVisible(Integer userId, boolean admin, boolean onlyEnabled) {
         LambdaQueryWrapper<KnowledgeBaseDO> w = new LambdaQueryWrapper<>();
-        w.eq(KnowledgeBaseDO::getEnabled, KnowledgeBaseDO.ENABLED_YES);
+        if (onlyEnabled) {
+            w.eq(KnowledgeBaseDO::getEnabled, KnowledgeBaseDO.ENABLED_YES);
+        }
         if (!admin) {
             // (scope='shared' OR ownerId=我)
             // userId 为空时不拼 ownerId 条件，退化成"只看公共库"（fail-closed）
@@ -115,8 +138,16 @@ public class KnowledgeBaseServiceImpl implements KnowledgeBaseService {
     }
 
     @Override
-    public List<Long> visibleKbIds(Integer userId, boolean admin) {
-        return listVisible(userId, admin).stream().map(KnowledgeBaseBO::getId).toList();
+    public List<Long> privateKbIdsOf(Integer ownerId) {
+        if (ownerId == null) {
+            return List.of();
+        }
+        // 故意不加 enabled 条件：停用的私有库仍占配额，否则"停用再建库"可绕过上传上限
+        return baseMapper.selectList(new LambdaQueryWrapper<KnowledgeBaseDO>()
+                        .select(KnowledgeBaseDO::getId)
+                        .eq(KnowledgeBaseDO::getOwnerId, ownerId)
+                        .eq(KnowledgeBaseDO::getScope, KnowledgeBaseDO.SCOPE_PRIVATE))
+                .stream().map(KnowledgeBaseDO::getId).toList();
     }
 
     @Override

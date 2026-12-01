@@ -77,7 +77,9 @@ public interface KnowledgeDocService {
      * 分页查询。
      *
      * @param kbId        非空时只看这个库；为空表示不限库
-     * @param ownerUserId 非空时按「自己的 或 共享的」过滤；为 null 表示不限（管理员）
+     * @param ownerUserId 非空时按「我能看到的库」过滤
+     *                    （= {@code KnowledgeBaseService#visibleKbIdsIncludeDisabled}，含停用库）；
+     *                    为 null 表示不限（管理员看全量账本）
      */
     PageResult<KnowledgeDocBO> page(int pageNo, int pageSize,
                                     Long kbId, String category, String status, String scope, String keyword,
@@ -87,20 +89,27 @@ public interface KnowledgeDocService {
     void delete(Long id);
 
     /**
-     * 某用户名下的私人文档数（{@code scope=private}，所有状态都算）。
+     * 某用户名下私有库里的文档数（<b>所有状态、含停用的库</b>）。
      *
      * <p>用于上传配额：processing / failed 也占名额，否则失败重传可以无限绕过；
-     * 删除后自然释放。管理员与 shared 文档不计入。
+     * 删除后自然释放。管理员与公共库的文档不计入。
+     *
+     * <p><b>2026-12-01 起不看 {@code doc.scope}</b>：直接数他名下私有库里的文档。
+     * 含停用库是有意的，否则"建库→传满→停用→再建库"能绕过上限。
      */
     long countPrivateByOwner(Integer userId);
 
     /**
      * 统计。
      *
-     * @param ownerUserId 非空时只统计「自己的 或 共享的」；为 null 表示全量
+     * @param ownerUserId 非空时只统计「我能看到的库」；为 null 表示全量
      */
     Map<String, Object> stats(Integer ownerUserId);
 
-    /** 已有的归类取值（供前端下拉），只返回非空值。 */
+    /**
+     * 已有的归类取值（供前端下拉），只返回非空值。
+     *
+     * @param ownerUserId 非空时只取「我能看到的库」里的归类；为 null 表示全量
+     */
     List<String> listCategories(Integer ownerUserId);
 }

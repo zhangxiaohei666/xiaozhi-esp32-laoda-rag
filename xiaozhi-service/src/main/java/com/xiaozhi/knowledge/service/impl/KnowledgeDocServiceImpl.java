@@ -11,6 +11,7 @@ import com.xiaozhi.knowledge.dal.mysql.dataobject.KnowledgeChunkDO;
 import com.xiaozhi.knowledge.dal.mysql.dataobject.KnowledgeDocDO;
 import com.xiaozhi.knowledge.dal.mysql.mapper.KnowledgeChunkMapper;
 import com.xiaozhi.knowledge.dal.mysql.mapper.KnowledgeDocMapper;
+import com.xiaozhi.knowledge.service.KnowledgeBaseService;
 import com.xiaozhi.knowledge.service.KnowledgeDocService;
 import jakarta.annotation.Resource;
 import lombok.extern.slf4j.Slf4j;
@@ -53,6 +54,18 @@ public class KnowledgeDocServiceImpl implements KnowledgeDocService {
     /** DO ↔ BO 转换（MapStruct 生成实现）。 */
     @Resource
     private KnowledgeConvert knowledgeConvert;
+
+    /**
+     * 库表读取入口。
+     *
+     * <p><b>2026-12-01 的口径统一</b>：文档的可见性由「所属库」决定，
+     * {@code doc.scope} 自此只是冗余展示列、不参与任何过滤。
+     *
+     * <p><b>依赖方向是单向的</b>：{@code KnowledgeBaseServiceImpl} 只用 Mapper，
+     * 不会反过来依赖本类，因此这里注入库服务不会形成循环。
+     */
+    @Resource
+    private KnowledgeBaseService knowledgeBaseService;
 
     @Override
     public void insertProcessing(KnowledgeDocBO doc) {
@@ -194,13 +207,17 @@ public class KnowledgeDocServiceImpl implements KnowledgeDocService {
             qw.and(w -> w.like(KnowledgeDocDO::getTitle, keyword)
                     .or().like(KnowledgeDocDO::getFileName, keyword));
         }
-        // 非管理员：看「自己的 + 共享的」，与 stats / listCategories / assertCanSee 同一口径。
-        // 2026-11-25 修正：原来只按 userId 过滤，共享资料在列表里全部消失（统计卡片却计数），
-        // 普通用户知识库页面空白。共享资料只读展示：删除仍走 assertCanModify（本人或管理员），
-        // 放开列表不等于放开写权限；scope 筛选参数与本条件 AND 组合，互不覆盖。
+        // 非管理员：按「我能看到的库」过滤，与 stats / listCategories / 检索同一口径。
+        // 2026-12-01 由 doc.scope 改来：可见性挂在库上，改库的 scope 立刻生效，
+        // 不用同步刷 73 行文档的冗余列。scope 查询参数仍按冗余列过滤（只读查询、无副作用），
+        // 与本条件 AND 组合，互不覆盖。
         if (ownerUserId != null) {
-            qw.and(w -> w.eq(KnowledgeDocDO::getUserId, ownerUserId)
-                    .or().eq(KnowledgeDocDO::getScope, KnowledgeDocDO.SCOPE_SHARED));
+            List<Long> ledgerKbIds = knowledgeBaseService.visibleKbIdsIncludeDisabled(ownerUserId, false);
+            if (ledgerKbIds.isEmpty()) {
+                // 一个可见库都没有：直接空页。绝不能把空 IN 当成"不过滤"——那等于放开全库
+                return new PageResult<>(List.of(), 0L, pageNo, pageSize);
+            }
+            qw.in(KnowledgeDocDO::getKbId, ledgerKbIds);
         }
         qw.orderByDesc(KnowledgeDocDO::getCreateTime);
 
@@ -217,9 +234,15 @@ public class KnowledgeDocServiceImpl implements KnowledgeDocService {
         if (userId == null) {
             return 0L;
         }
-        return docMapper.selectCount(new LambdaQueryWrapper<KnowledgeDocDO>()
-            .eq(KnowledgeDocDO::getUserId, userId)
-            .eq(KnowledgeDocDO::getScope, KnowledgeDocBO.SCOPE_PRIVATE));
+        // 口径：我名下所有私有库里的文档（含停用的库），不再看 doc.scope。
+        // 含停用库是有意的：否则"建库→传满→停用→再建库"能绕过上传配额。
+        List<Long> privateKbIds = knowledgeBaseService.privateKbIdsOf(userId);
+        if (privateKbIds.isEmpty()) {
+            return 0L;
+        }
+        Long n = docMapper.selectCount(new LambdaQueryWrapper<KnowledgeDocDO>()
+                .in(KnowledgeDocDO::getKbId, privateKbIds));
+        return n == null ? 0L : n;
     }
 
     @Override
@@ -232,12 +255,20 @@ public class KnowledgeDocServiceImpl implements KnowledgeDocService {
     @Override
     public Map<String, Object> stats(Integer ownerUserId) {
         LambdaQueryWrapper<KnowledgeDocDO> qw = new LambdaQueryWrapper<>();
+        // 2026-12-01：从「自己的 + scope=shared」改为「我能看到的库」，
+        // 与列表 / 归类 / 检索完全同口径。库停用 → 这里的数字跟着减，不会出现两套账。
         if (ownerUserId != null) {
-            qw.and(w -> w.eq(KnowledgeDocDO::getUserId, ownerUserId)
-                    .or().eq(KnowledgeDocDO::getScope, KnowledgeDocDO.SCOPE_SHARED));
+            List<Long> ledgerKbIds = knowledgeBaseService.visibleKbIdsIncludeDisabled(ownerUserId, false);
+            if (ledgerKbIds.isEmpty()) {
+                return toStatsMap(List.of());
+            }
+            qw.in(KnowledgeDocDO::getKbId, ledgerKbIds);
         }
-        List<KnowledgeDocDO> docs = docMapper.selectList(qw);
+        return toStatsMap(docMapper.selectList(qw));
+    }
 
+    /** 把一批文档汇总成统计口径的 Map（文档数 / 成败 / 块数 / 字数）。 */
+    private static Map<String, Object> toStatsMap(List<KnowledgeDocDO> docs) {
         int total = docs.size();
         int success = 0;
         int failed = 0;
@@ -269,9 +300,13 @@ public class KnowledgeDocServiceImpl implements KnowledgeDocService {
     public List<String> listCategories(Integer ownerUserId) {
         LambdaQueryWrapper<KnowledgeDocDO> qw = new LambdaQueryWrapper<>();
         qw.select(KnowledgeDocDO::getCategory).isNotNull(KnowledgeDocDO::getCategory);
+        // 与列表 / 统计同口径：按可见库过滤，不看 doc.scope
         if (ownerUserId != null) {
-            qw.and(w -> w.eq(KnowledgeDocDO::getUserId, ownerUserId)
-                    .or().eq(KnowledgeDocDO::getScope, KnowledgeDocDO.SCOPE_SHARED));
+            List<Long> ledgerKbIds = knowledgeBaseService.visibleKbIdsIncludeDisabled(ownerUserId, false);
+            if (ledgerKbIds.isEmpty()) {
+                return List.of();
+            }
+            qw.in(KnowledgeDocDO::getKbId, ledgerKbIds);
         }
         return docMapper.selectList(qw).stream()
                 .map(KnowledgeDocDO::getCategory)

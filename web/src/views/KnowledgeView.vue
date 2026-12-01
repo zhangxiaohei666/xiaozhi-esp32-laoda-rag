@@ -353,15 +353,19 @@ async function loadBases() {
 /**
  * 我能往里传的库。
  *
- * 与后端 `assertCanWriteKb` 同一套规则：管理员可写全部启用库；普通用户只能写自己名下的
- * 私有库（公共库只读）。这里先过滤掉，用户就不会选到一个必然被 403 拒绝的库。
+ * 与后端 `assertCanWriteKb` 同一套规则：管理员可写全部**启用**库；普通用户只能写自己名下的
+ * 私有启用库（公共库只读）。这里先过滤掉，用户就不会选到一个必然被 403 拒绝的库。
+ *
+ * `bases` 现在会带上停用库（否则库主停用后找不到自己的库、没法恢复），
+ * 所以停用库要在这里剔除 —— 它们不能作为上传落点。
  */
 const writableBases = computed<KnowledgeBase[]>(() => {
+  const enabled = bases.value.filter((b) => b.enabled !== 0)
   if (userStore.isAdmin) {
-    return bases.value
+    return enabled
   }
   const me = userStore.userInfo?.userId
-  return bases.value.filter((b) => b.scope !== 'shared' && b.ownerId === me)
+  return enabled.filter((b) => b.scope !== 'shared' && b.ownerId === me)
 })
 
 /**
