@@ -555,6 +555,9 @@ async function handleIngest() {
       loadData(queryKnowledgeDocs)
       loadStats()
       loadCategories()
+      // 必须重拉库列表：普通用户首次上传时后端会顺手建「我的私人资料」，
+      // 不刷新的话列表里新文档的「所属库」只能显示成 #7 这种裸 id
+      void loadBases()
     } else {
       message.error(created.message || t('knowledge.ingestFailed'))
     }
