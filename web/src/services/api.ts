@@ -59,8 +59,10 @@ export default {
     close: '/chat/close',
   },
   // 知识库：一步式入库 —— POST documents 一个 multipart 请求同时带文件与元信息
+  // bases = 库列表（上传时选目标库、列表页显示所属库都靠它）
   knowledge: {
     documents: '/knowledge/documents',
+    bases: '/knowledge/bases',
     stats: '/knowledge/stats',
     categories: '/knowledge/categories',
     search: '/knowledge/search',

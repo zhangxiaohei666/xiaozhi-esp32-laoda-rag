@@ -3,22 +3,52 @@
  *
  * 与后端 `KnowledgeController` / `sys_knowledge_doc` 一一对应；
  * 分块表只存目录（heading / 字数），**不含正文** —— 正文在向量库与磁盘原文里。
+ *
+ * 2026-12-01 起「库」是归属、可见性与切法的唯一来源（表 `sys_knowledge_base`）：
+ * 文档落在哪个库就继承那个库的规则，`scope` 字段降级为冗余展示，前端不再上传它。
  */
 
-/** 可见性：private 仅本人可见，shared 所有人可见（只有管理员能设 shared） */
+/** 可见性：private 仅本人可见，shared 所有人可见（由「库」决定，文档不再单独设） */
 export type KnowledgeScope = 'private' | 'shared'
 
 /** 处理状态 */
 export type KnowledgeStatus = 'processing' | 'success' | 'failed'
 
+/**
+ * 知识库（一组文档的容器，对应后端 `KnowledgeBaseResp`）。
+ *
+ * 上传时选的就是它；一篇文档永远属于且只属于一个库。
+ */
+export interface KnowledgeBase {
+  id: number
+  name: string
+  scope: KnowledgeScope
+  /** 归属人；公共库为 0 */
+  ownerId: number
+  /** 切块方法：AUTO / NAIVE / GENERAL / LAW / QA / TABLE / ONE */
+  chunkMethod: string
+  chunkTokenNum?: number
+  /** 重叠字符数（非 token） */
+  chunkOverlap?: number
+  description?: string
+  /** 1-启用 0-停用 */
+  enabled: number
+  /** 库里文档数（后端现查现填，列表页直接显示"N 篇"） */
+  docCount?: number
+  createTime?: string
+}
+
 /** 文档（一份文件一行） */
 export interface KnowledgeDoc {
   /** 账本自增主键（身份，永不变） */
   id: number
+  /** 所属知识库 id（可见性、切法都跟着它走） */
+  kbId?: number
   /** 内容指纹（去重标识，跨环境同步用它匹配） */
   contentHash?: string
   title: string
   category?: string
+  /** 冗余展示字段：与所属库的 scope 同步写入 */
   scope: KnowledgeScope
   sourceType: string
   fileName?: string
@@ -51,11 +81,15 @@ export interface KnowledgeChunk {
  * 上传并入库的入参（**不含 userId**，归属由后端从会话取）。
  *
  * 文件本体和元信息一起走同一个 multipart 请求 —— 不再有"先上传拿 fileId"那一步。
+ *
+ * `kbId` 为空表示"由后端按角色兜底"：管理员落默认公共库，普通用户落自己的
+ * 「我的私人资料」（没有就自动建）。前端只在用户明确选库或角色有默认库时才传。
  */
 export interface KnowledgeCreatePayload {
   file: File
   category?: string
-  scope?: KnowledgeScope
+  /** 目标知识库；不传走后端兜底规则 */
+  kbId?: number
   url?: string
   /** yyyy-MM-dd */
   publishDate?: string
@@ -86,6 +120,8 @@ export interface KnowledgeStats {
 export interface KnowledgeQueryParams {
   pageNo?: number
   pageSize?: number
+  /** 按库筛选，为空表示不限 */
+  kbId?: number
   category?: string
   status?: KnowledgeStatus | ''
   scope?: KnowledgeScope | ''

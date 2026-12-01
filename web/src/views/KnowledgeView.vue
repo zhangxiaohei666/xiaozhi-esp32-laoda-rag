@@ -96,7 +96,7 @@
         :data-source="dataSource"
         :loading="loading"
         :pagination="pagination"
-        :scroll="{ x: 1100 }"
+        :scroll="{ x: 1160 }"
         row-key="id"
         @change="onTableChange"
       >
@@ -116,10 +116,8 @@
             <span v-else class="muted">{{ t('knowledge.uncategorized') }}</span>
           </template>
 
-          <template v-else-if="column.key === 'scope'">
-            <a-tag :color="record.scope === 'shared' ? 'blue' : 'default'">
-              {{ record.scope === 'shared' ? t('knowledge.scopeShared') : t('knowledge.scopePrivate') }}
-            </a-tag>
+          <template v-else-if="column.key === 'base'">
+            <a-tag color="geekblue">{{ baseNameOf(record.kbId) }}</a-tag>
           </template>
 
           <template v-else-if="column.key === 'status'">
@@ -194,14 +192,18 @@
           />
         </a-form-item>
 
-        <a-form-item :label="t('knowledge.scope')">
-          <a-radio-group v-model:value="uploadForm.scope">
-            <a-radio value="private">{{ t('knowledge.scopePrivate') }}</a-radio>
-            <a-radio v-permission="'system:knowledge:manage'" value="shared">
-              {{ t('knowledge.scopeShared') }}
-            </a-radio>
-          </a-radio-group>
-          <div class="muted small">{{ t('knowledge.scopeTip') }}</div>
+        <a-form-item :label="t('knowledge.targetBase')">
+          <a-select
+            v-model:value="uploadForm.kbId"
+            :options="uploadBaseOptions"
+            :placeholder="t('knowledge.targetBasePlaceholder')"
+            allow-clear
+          >
+            <template #notFoundContent>
+              <span class="muted small">{{ t('knowledge.targetBaseEmpty') }}</span>
+            </template>
+          </a-select>
+          <div class="muted small">{{ uploadBaseTip }}</div>
         </a-form-item>
 
         <a-form-item :label="t('knowledge.sourceUrl')">
@@ -232,8 +234,8 @@
         <a-descriptions-item :label="t('knowledge.category')">
           {{ detailDoc?.category || t('knowledge.uncategorized') }}
         </a-descriptions-item>
-        <a-descriptions-item :label="t('knowledge.scope')">
-          {{ detailDoc?.scope === 'shared' ? t('knowledge.scopeShared') : t('knowledge.scopePrivate') }}
+        <a-descriptions-item :label="t('knowledge.columnBase')">
+          {{ baseNameOf(detailDoc?.kbId) }}
         </a-descriptions-item>
         <a-descriptions-item :label="t('knowledge.status')">
           {{ detailDoc ? statusText(detailDoc.status) : '' }}
@@ -268,15 +270,16 @@ import { message } from 'ant-design-vue'
 import { SearchOutlined, UploadOutlined } from '@ant-design/icons-vue'
 import type { TableColumnsType, UploadFile } from 'ant-design-vue'
 import type {
+  KnowledgeBase,
   KnowledgeChunk,
   KnowledgeDoc,
   KnowledgeQueryParams,
-  KnowledgeScope,
   KnowledgeStats,
 } from '@/types/knowledge'
 import {
   createKnowledgeDoc,
   deleteKnowledgeDoc,
+  queryKnowledgeBases,
   queryKnowledgeCategories,
   queryKnowledgeDetail,
   queryKnowledgeDocs,
@@ -329,6 +332,80 @@ async function loadCategories() {
   }
 }
 
+// ---------------- 知识库列表（上传选库 + 列表把 kbId 翻成库名） ----------------
+const bases = ref<KnowledgeBase[]>([])
+
+async function loadBases() {
+  try {
+    const res = await queryKnowledgeBases()
+    bases.value = res.data || []
+  } catch {
+    // 列表拿不到不阻断页面：上传时 kbId 留空，后端按角色兜底（管理员→公共库，普通用户→私人库）
+    bases.value = []
+  }
+  // 打开弹窗时若默认值还没定（首次加载慢、用户直接点了上传），这里补一次；
+  // 用户已经手选过就不覆盖
+  if (uploadVisible.value && uploadForm.kbId == null) {
+    uploadForm.kbId = defaultBaseId.value
+  }
+}
+
+/**
+ * 我能往里传的库。
+ *
+ * 与后端 `assertCanWriteKb` 同一套规则：管理员可写全部启用库；普通用户只能写自己名下的
+ * 私有库（公共库只读）。这里先过滤掉，用户就不会选到一个必然被 403 拒绝的库。
+ */
+const writableBases = computed<KnowledgeBase[]>(() => {
+  if (userStore.isAdmin) {
+    return bases.value
+  }
+  const me = userStore.userInfo?.userId
+  return bases.value.filter((b) => b.scope !== 'shared' && b.ownerId === me)
+})
+
+/**
+ * 默认落点，与后端"不传 kbId"时的兜底保持一致：
+ * - 管理员 → 1 号默认公共库（`getDefault()` 硬编码 `DEFAULT_ID`；不在可写列表再退第一个）
+ * - 普通用户 → 自己 id 最小的私有库（`getOrCreatePrivate → findFirstPrivate` 的口径）
+ * - 普通用户还没有私有库 → undefined，提交时不带 kbId，由后端自动创建
+ */
+const defaultBaseId = computed<number | undefined>(() => {
+  if (userStore.isAdmin) {
+    const def = writableBases.value.find((b) => b.id === 1)
+    return def?.id ?? writableBases.value[0]?.id
+  }
+  const own = writableBases.value
+    .filter((b) => b.ownerId === userStore.userInfo?.userId)
+    .sort((a, b) => a.id - b.id)
+  return own[0]?.id
+})
+
+const uploadBaseOptions = computed(() =>
+  writableBases.value.map((b) => ({
+    value: b.id,
+    label: b.scope === 'shared' ? `${b.name}${t('knowledge.baseSharedSuffix')}` : b.name,
+  })),
+)
+
+const uploadBaseTip = computed(() => {
+  if (userStore.isAdmin) {
+    return t('knowledge.targetBaseTipAdmin')
+  }
+  if (writableBases.value.length === 0) {
+    return t('knowledge.targetBaseTipAutoCreate')
+  }
+  return t('knowledge.targetBaseTipUser')
+})
+
+/** kbId → 库名；库列表没加载到时退化成 #id，总比空白强 */
+function baseNameOf(kbId?: number): string {
+  if (kbId == null) {
+    return t('knowledge.baseUnknown')
+  }
+  return bases.value.find((b) => b.id === kbId)?.name ?? `#${kbId}`
+}
+
 // ---------------- 列表 ----------------
 const searchForm = reactive<KnowledgeQueryParams>({
   category: undefined,
@@ -365,7 +442,7 @@ const columns = computed<TableColumnsType>(() => {
   const base: TableColumnsType = [
     { title: t('knowledge.columnTitle'), dataIndex: 'title', key: 'title', width: 260 },
     { title: t('knowledge.category'), dataIndex: 'category', key: 'category', width: 120, align: 'center' },
-    { title: t('knowledge.scope'), dataIndex: 'scope', key: 'scope', width: 100, align: 'center' },
+    { title: t('knowledge.columnBase'), dataIndex: 'kbId', key: 'base', width: 150, align: 'center' },
     { title: t('knowledge.status'), dataIndex: 'status', key: 'status', width: 100, align: 'center' },
     { title: t('knowledge.charCountLabel'), dataIndex: 'charCount', key: 'charCount', width: 90, align: 'center' },
     { title: t('knowledge.chunkCountLabel'), dataIndex: 'chunkCount', key: 'chunkCount', width: 80, align: 'center' },
@@ -405,24 +482,26 @@ const fileList = ref<UploadFile[]>([])
 
 const uploadForm = reactive<{
   category: string
-  scope: KnowledgeScope
+  kbId: number | undefined
   url: string
   publishDate: string | undefined
 }>({
   category: '',
-  scope: 'private',
+  kbId: undefined,
   url: '',
   publishDate: undefined,
 })
 
 function openUpload() {
   uploadForm.category = ''
-  uploadForm.scope = 'private'
+  uploadForm.kbId = defaultBaseId.value
   uploadForm.url = ''
   uploadForm.publishDate = undefined
   selectedFile.value = null
   fileList.value = []
   uploadVisible.value = true
+  // 每次开弹窗刷新库列表：期间可能新建/停用了库，用旧列表会选到不存在的库
+  void loadBases()
 }
 
 /**
@@ -457,10 +536,11 @@ async function handleIngest() {
   ingesting.value = true
   try {
     // 一个请求搞定：文件 + 元信息一起 multipart 提交，后端校验 → 解析 → 入库
+    // 可见性不再上传，由目标库决定；kbId 为空时后端按角色兜底
     const created = await createKnowledgeDoc({
       file: selectedFile.value,
       category: uploadForm.category || undefined,
-      scope: uploadForm.scope,
+      kbId: uploadForm.kbId,
       url: uploadForm.url || undefined,
       publishDate: uploadForm.publishDate,
     })
@@ -527,6 +607,7 @@ onMounted(() => {
   loadData(queryKnowledgeDocs)
   loadStats()
   loadCategories()
+  loadBases()
 })
 </script>
 

@@ -1,6 +1,7 @@
 import { http } from './request'
 import api from './api'
 import type {
+  KnowledgeBase,
   KnowledgeCreatePayload,
   KnowledgeCreateResult,
   KnowledgeDetail,
@@ -16,7 +17,8 @@ import type {
  * （上传照样写磁盘且只校验登录、复用没落地、失败后原文件已被搬走必须重传），
  * 反而多出一套暂存目录与孤儿文件。合并后后端在一次请求内完成校验 → 解析 → 入库。
  *
- * `scope=shared` 只有管理员能设，普通用户传了会被后端 403 拒绝。
+ * **不再传 scope**：可见性由目标库决定。`kbId` 有值就传（后端校验"能不能写"），
+ * 没值就交给后端兜底（管理员落默认公共库，普通用户落自己的私人库）。
  */
 export function createKnowledgeDoc(payload: KnowledgeCreatePayload) {
   const form = new FormData()
@@ -25,8 +27,8 @@ export function createKnowledgeDoc(payload: KnowledgeCreatePayload) {
   if (payload.category) {
     form.append('category', payload.category)
   }
-  if (payload.scope) {
-    form.append('scope', payload.scope)
+  if (payload.kbId != null) {
+    form.append('kbId', String(payload.kbId))
   }
   if (payload.url) {
     form.append('url', payload.url)
@@ -35,6 +37,16 @@ export function createKnowledgeDoc(payload: KnowledgeCreatePayload) {
     form.append('publishDate', payload.publishDate)
   }
   return http.postMultipart<KnowledgeCreateResult>(api.knowledge.documents, form)
+}
+
+/**
+ * 我能看到的库列表（管理员 = 全部启用库；普通用户 = 公共库 + 自己名下的库）。
+ *
+ * 上传对话框用它填"目标知识库"下拉，列表页用它把 kbId 翻成库名 ——
+ * 所以两处共用同一次请求结果，不各自查一遍。
+ */
+export function queryKnowledgeBases() {
+  return http.get<KnowledgeBase[]>(api.knowledge.bases)
 }
 
 /** 文档列表（非管理员只返回「自己的 + 共享的」） */
