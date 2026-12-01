@@ -22,6 +22,15 @@ public class KnowledgeDocResp {
     @Schema(description = "文档ID（账本自增主键）")
     private Long id;
 
+    /**
+     * 所属知识库 id（= sys_knowledge_base.id）。
+     *
+     * <p>2026-12-01 加：前端要按库分组/筛选，必须知道每篇属于哪个库。
+     * 没有它，列表页只能显示扁平的 73 条，用户无法判断"这篇是公共的还是我自己的"。
+     */
+    @Schema(description = "所属知识库ID")
+    private Long kbId;
+
     @Schema(description = "内容指纹，用于识别同一份内容")
     private String contentHash;
 

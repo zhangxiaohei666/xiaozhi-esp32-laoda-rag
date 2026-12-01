@@ -1,6 +1,8 @@
 package com.xiaozhi.knowledge;
 
+import com.xiaozhi.common.model.bo.KnowledgeBaseBO;
 import com.xiaozhi.knowledge.service.KnowledgeAccessGuard;
+import com.xiaozhi.knowledge.service.KnowledgeBaseService;
 import com.xiaozhi.knowledge.service.KnowledgeDocService;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
@@ -35,6 +37,13 @@ class KnowledgeIngestAppServiceQuotaTest {
     @Mock
     private KnowledgeAccessGuard knowledgeAccessGuard;
 
+    /**
+     * 2026-12-01 补：create() 现在第一步是 resolveTargetKb()，强依赖库账本。
+     * 不注入这个 mock 会直接 NPE，测不到配额逻辑。
+     */
+    @Mock
+    private KnowledgeBaseService knowledgeBaseService;
+
     private KnowledgeIngestAppService appService;
 
     @BeforeEach
@@ -42,11 +51,20 @@ class KnowledgeIngestAppServiceQuotaTest {
         appService = new KnowledgeIngestAppService();
         ReflectionTestUtils.setField(appService, "knowledgeDocService", knowledgeDocService);
         ReflectionTestUtils.setField(appService, "knowledgeAccessGuard", knowledgeAccessGuard);
+        ReflectionTestUtils.setField(appService, "knowledgeBaseService", knowledgeBaseService);
     }
 
     @Test
     void rejectsTwentyFirstPrivateDocumentBeforeAnyWrite() {
+        // 普通用户未指定库 → 落自己的私人库（库号 2）
+        KnowledgeBaseBO privateKb = new KnowledgeBaseBO();
+        privateKb.setId(2L);
+        privateKb.setScope(KnowledgeBaseBO.SCOPE_PRIVATE);
+        privateKb.setOwnerId(USER_ID);
+        privateKb.setEnabled(KnowledgeBaseBO.ENABLED_YES);
+
         when(knowledgeAccessGuard.isAdmin()).thenReturn(false);
+        when(knowledgeBaseService.getOrCreatePrivate(USER_ID)).thenReturn(privateKb);
         when(knowledgeDocService.findByKbAndHash(anyLong(), anyString())).thenReturn(null);
         when(knowledgeDocService.countPrivateByOwner(USER_ID))
             .thenReturn((long) KnowledgeIngestAppService.MAX_PRIVATE_DOCS);

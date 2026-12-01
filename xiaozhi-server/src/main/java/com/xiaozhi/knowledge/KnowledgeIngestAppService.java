@@ -278,11 +278,17 @@ public class KnowledgeIngestAppService {
             throw new OperationFailedException("读取原文失败：" + e.getMessage(), e);
         }
 
-        // 指纹、归类、可见性、归属全部沿用账本，不重算 —— 重算是上传的职责
+        // 指纹、归类、可见性、归属、库号全部沿用账本，不重算 —— 重算是上传的职责
+        //
+        // ⚠️ 2026-12-01 修：这里原来用 8 参构造，kbId 会走兼容构造的默认值 1。
+        //    后果是**重建一篇私人库（kb-2）的文档时，payload 里的 kb_id 被写成 1**，
+        //    那篇私人资料的分块就变成公共库的分块，所有用户都能检索到 —— 直接泄露。
+        //    重建必须显式带上 doc.getKbId()，不能依赖默认值。
         DocumentIngestService.IngestOptions options = new DocumentIngestService.IngestOptions(
                 docId, doc.getContentHash(), filePath,
                 doc.getUrl(), doc.getUserId(), doc.getScope(), doc.getCategory(),
-                doc.getPublishDate() == null ? null : doc.getPublishDate().toString());
+                doc.getPublishDate() == null ? null : doc.getPublishDate().toString(),
+                doc.getKbId() == null ? KnowledgeDocBO.DEFAULT_KB_ID : doc.getKbId());
 
         long begin = System.currentTimeMillis();
         DocumentIngestService.IngestResult result;
