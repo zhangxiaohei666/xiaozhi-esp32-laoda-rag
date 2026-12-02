@@ -239,7 +239,25 @@ public final class KnowledgeChunker {
     // ---------------------------------------------------------------- 对外类型
 
     public enum DocType {
-        TABLE, LAW, QA, ONE, GENERAL
+        TABLE, LAW, QA, ONE, GENERAL;
+
+        /**
+         * 解析前端/账本传来的类型名；null、空串、未知值一律返回 null（= 走自动判定）。
+         *
+         * <p><b>不抛异常</b>：类型只是"帮系统判断"的可选提示，传错了不该让整次上传失败。
+         * 用户手里是文件、不是枚举名——容忍脏值是这条链路的默认姿态。
+         */
+        public static DocType parse(String raw) {
+            if (raw == null || raw.isBlank()) {
+                return null;
+            }
+            for (DocType t : values()) {
+                if (t.name().equalsIgnoreCase(raw.trim())) {
+                    return t;
+                }
+            }
+            return null;
+        }
     }
 
     public record Chunk(String text, String heading, DocType docType) {
@@ -287,8 +305,22 @@ public final class KnowledgeChunker {
     // ---------------------------------------------------------------- 入口
 
     public static Plan plan(String rawText, String fallbackTitle) {
+        return plan(rawText, fallbackTitle, (DocType) null);
+    }
+
+    /**
+     * 带「用户声明类型」的入口（2026-12-02）。
+     *
+     * <p>{@code forced} 非空时跳过 {@link #classify}——用户只是替系统回答
+     * "这份资料是什么形态"，切法本身不变。为空时与老路径逐字节一致，
+     * 188 块基线不受影响。
+     *
+     * <p>为什么不校验"声明的类型与正文像不像"：用户手里有原件、系统只有解析后的文本，
+     * 谁更可信不需要论证。选错了改一次类型重切即可，不必在这里拦截。
+     */
+    public static Plan plan(String rawText, String fallbackTitle, DocType forced) {
         String body = prepare(rawText);
-        DocType type = classify(body);
+        DocType type = forced != null ? forced : classify(body);
         String title = titleOf(body, fallbackTitle);
 
         List<Chunk> chunks = switch (type) {
@@ -330,10 +362,20 @@ public final class KnowledgeChunker {
      * @param config 切法配置；null 视为 AUTO
      */
     public static Plan plan(String rawText, String fallbackTitle, ChunkConfig config) {
+        return plan(rawText, fallbackTitle, config, (DocType) null);
+    }
+
+    /**
+     * 完整入口：库级切法（AUTO / OVERLAP）+ 文档级类型提示（可空）。
+     *
+     * <p>两个维度互不干扰：{@code config} 决定"切完怎么后处理"，
+     * {@code forced} 决定"用哪套切法"，全空时退化成老路径。
+     */
+    public static Plan plan(String rawText, String fallbackTitle, ChunkConfig config, DocType forced) {
         if (config == null || config.isAuto()) {
-            return plan(rawText, fallbackTitle);
+            return plan(rawText, fallbackTitle, forced);
         }
-        return planOverlap(rawText, fallbackTitle, config);
+        return planOverlap(rawText, fallbackTitle, config, forced);
     }
 
     /** 带切法配置的切块。 */
@@ -357,8 +399,8 @@ public final class KnowledgeChunker {
      * </ol>
      * 软目标与分隔符可配本版未实现，理由见《RAG切块改造实施记录》阶段 2。
      */
-    private static Plan planOverlap(String rawText, String fallbackTitle, ChunkConfig cfg) {
-        Plan base = plan(rawText, fallbackTitle);
+    private static Plan planOverlap(String rawText, String fallbackTitle, ChunkConfig cfg, DocType forced) {
+        Plan base = plan(rawText, fallbackTitle, forced);
         List<Chunk> chunks = base.chunks();
         if (cfg.mergeFirstFragment()) {
             chunks = mergeFirstFragment(chunks, base.docType());

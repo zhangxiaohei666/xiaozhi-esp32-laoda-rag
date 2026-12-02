@@ -213,36 +213,37 @@ public class DocumentIngestService {
      * @param publishDate 发布日期 yyyy-MM-dd；空则用 md 头部「发布日期：」
      * @param kbId        所属知识库 id，写进向量 payload 的 {@code kb_id}，检索时按它过滤。
      *                    为空按默认库 {@code 1} 处理（2026-12-01 加）
+     * @param docType     用户声明的资料形态（QA / LAW / TABLE / GENERAL）；null = 自动判定（2026-12-02 加）
      */
     public record IngestOptions(Long docId, String contentHash, String storedPath, String sourceUrl,
                                 Integer userId, String scope, String category, String publishDate,
-                                Long kbId, String chunkMethod) {
+                                Long kbId, String chunkMethod, String docType) {
 
-        /** 抓取器/批量导入的便捷构造：无指纹、不落盘、共享可见、落默认库、老切法。 */
+        /** 抓取器/批量导入的便捷构造：无指纹、不落盘、共享可见、落默认库、老切法、自动判型。 */
         public static IngestOptions of(String sourceUrl, Integer userId) {
-            return new IngestOptions(null, null, null, sourceUrl, userId, "shared", null, null, 1L, "AUTO");
+            return new IngestOptions(null, null, null, sourceUrl, userId, "shared", null, null, 1L, "AUTO", null);
         }
 
         /**
-         * 兼容构造：不带切法，按 AUTO 处理。
+         * 兼容构造：不带切法与类型，按 AUTO + 自动判型处理。
          *
-         * <p>2026-12-01 加切法字段后保留它，让"不关心切法"的调用方（抓取器、批量导入）
-         * 不必逐处补参数；需要按库切法的上传/重建请用 10 参构造。
+         * <p>让"不关心切法"的调用方（抓取器、批量导入）不必逐处补参数；
+         * 上传与重建请用完整 11 参构造，否则用户选的资料形态会被丢掉。
          */
         public IngestOptions(Long docId, String contentHash, String storedPath, String sourceUrl,
                              Integer userId, String scope, String category, String publishDate, Long kbId) {
-            this(docId, contentHash, storedPath, sourceUrl, userId, scope, category, publishDate, kbId, "AUTO");
+            this(docId, contentHash, storedPath, sourceUrl, userId, scope, category, publishDate, kbId, "AUTO", null);
         }
 
         /**
-         * 兼容构造：不带 kbId 与切法的老调用方，自动落默认库 + 老切法。
+         * 兼容构造：不带 kbId / 切法 / 类型的老调用方，自动落默认库 + 老切法 + 自动判型。
          *
          * <p>保留它是为了让 {@code DocumentIngestService} 的签名改动不外溢到每个调用点；
-         * 真正需要按库入库的地方请用 10 参构造，否则资料会被静默塞进默认库。
+         * 真正需要按库入库的地方请用完整构造，否则资料会被静默塞进默认库。
          */
         public IngestOptions(Long docId, String contentHash, String storedPath, String sourceUrl,
                              Integer userId, String scope, String category, String publishDate) {
-            this(docId, contentHash, storedPath, sourceUrl, userId, scope, category, publishDate, 1L, "AUTO");
+            this(docId, contentHash, storedPath, sourceUrl, userId, scope, category, publishDate, 1L, "AUTO", null);
         }
 
         /** 实际写进 payload 的库号：null 兜底成默认库。 */
@@ -263,7 +264,8 @@ public class DocumentIngestService {
      * @param storedPath 原文落盘绝对路径；空串表示落盘失败（不影响入库）
      */
     public record IngestResult(Long docId, String contentHash, String title, int charCount,
-                               int chunkCount, List<Chunk> chunks, String storedPath, long pointsAfter) {
+                               int chunkCount, List<Chunk> chunks, String storedPath, long pointsAfter,
+                               String docType) {
     }
 
     // ---------------------------------------------------------------- 元信息解析
@@ -347,7 +349,7 @@ public class DocumentIngestService {
         List<Chunk> chunks;
         CHUNK_LABEL.set(fileName);
         try {
-            chunks = split(text, stripExtension(fileName), opts.chunkMethodOrDefault());
+            chunks = split(text, stripExtension(fileName), opts.chunkMethodOrDefault(), opts.docType());
         } finally {
             CHUNK_LABEL.remove();
         }
@@ -458,8 +460,10 @@ public class DocumentIngestService {
         }
         log.info("④ 入库完成: id={}, 文件={}, 原文 {} 字 → {} 块 → Qdrant（当前总点数 {}）",
                 docId, fileName, text.length(), chunks.size(), points);
+        // 块上带着实际使用的形态（自动判定或用户指定），取第一块即代表全篇
+        String usedDocType = chunks.isEmpty() ? null : chunks.get(0).docType();
         return new IngestResult(docId, contentHash, title, text.length(), chunks.size(),
-                chunks, storedPath, points);
+                chunks, storedPath, points, usedDocType);
     }
 
     /** Tika 抽取纯文本。 */
@@ -518,14 +522,28 @@ public class DocumentIngestService {
      * OVERLAP 走 {@code plan(text, title, ChunkConfig.OVERLAP)}（旧值 NAIVE 等价）。
      */
     static List<Chunk> split(String text, String fallbackTitle, String chunkMethod) {
-        KnowledgeChunker.Plan plan = KnowledgeChunker.plan(text, fallbackTitle, ChunkConfig.of(chunkMethod));
+        return split(text, fallbackTitle, chunkMethod, null);
+    }
+
+    /**
+     * 带「用户声明类型」的切块（2026-12-02 加）。
+     *
+     * <p>{@code docType} 是用户上传时选的资料形态（一问一答 / 分条制度 / 表格为主 / 普通文章），
+     * 为空表示交给自动判定。它只影响"用哪套切法"，不影响库级后处理（AUTO / OVERLAP），
+     * 两个参数各走各的维度。
+     */
+    static List<Chunk> split(String text, String fallbackTitle, String chunkMethod, String docType) {
+        ChunkConfig config = ChunkConfig.of(chunkMethod);
+        KnowledgeChunker.DocType forced = KnowledgeChunker.DocType.parse(docType);
+        KnowledgeChunker.Plan plan = KnowledgeChunker.plan(text, fallbackTitle, config, forced);
         List<Chunk> out = new ArrayList<>(plan.chunks().size());
         for (KnowledgeChunker.Chunk c : plan.chunks()) {
             out.add(new Chunk(c.text(), c.heading(), c.docType().name()));
         }
         if (traceEnabled) {
-            log.info("   [trace] 切块器判定类型={}，切法={}，标题={}，共 {} 块",
-                    plan.docType(), ChunkConfig.of(chunkMethod).method(), plan.title(), out.size());
+            log.info("   [trace] 切块器判定类型={}（{}），切法={}，标题={}，共 {} 块",
+                    plan.docType(), forced != null ? "用户指定" : "自动",
+                    config.method(), plan.title(), out.size());
         }
         return out;
     }

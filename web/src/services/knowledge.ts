@@ -36,6 +36,10 @@ export function createKnowledgeDoc(payload: KnowledgeCreatePayload) {
   if (payload.publishDate) {
     form.append('publishDate', payload.publishDate)
   }
+  // 资料形态：用户在下拉里选的；没选就不带，后端按自动判定处理
+  if (payload.docType) {
+    form.append('docType', payload.docType)
+  }
   return http.postMultipart<KnowledgeCreateResult>(api.knowledge.documents, form)
 }
 

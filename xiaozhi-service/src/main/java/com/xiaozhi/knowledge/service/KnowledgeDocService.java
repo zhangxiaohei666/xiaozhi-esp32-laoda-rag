@@ -37,7 +37,7 @@ public interface KnowledgeDocService {
     void insertProcessing(KnowledgeDocBO doc);
 
     /** 入库成功：更新字数、块数、状态与原文路径。 */
-    void markSuccess(Long id, int charCount, int chunkCount, String filePath);
+    void markSuccess(Long id, int charCount, int chunkCount, String filePath, String docType);
 
     /** 入库失败：记录原因，便于排查（扫描件 PDF、embedding 401 等）。 */
     void markFailed(Long id, String errorMsg);

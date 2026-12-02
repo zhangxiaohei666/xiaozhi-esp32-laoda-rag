@@ -71,6 +71,16 @@ public class KnowledgeDocBO {
     private String title;
     private String category;
 
+    /**
+     * 用户声明的资料形态（2026-12-02）：QA / LAW / TABLE / GENERAL；null = 自动判定。
+     *
+     * <p>重建时按它重切——沿用用户上次的选择，不重新猜。
+     */
+    private String declaredType;
+
+    /** 实际使用的形态（自动判定结果或用户指定值）；null = 历史数据未记录。 */
+    private String docType;
+
     /** 可见性：private / shared */
     private String scope;
 

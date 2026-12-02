@@ -168,7 +168,9 @@ public class KnowledgeController extends BaseController {
             @Parameter(description = "发布日期 yyyy-MM-dd，可空")
             @RequestParam(required = false) String publishDate,
             @Parameter(description = "来源类型，可空")
-            @RequestParam(required = false) String sourceType) throws Exception {
+            @RequestParam(required = false) String sourceType,
+            @Parameter(description = "资料形态，可空：QA-一问一答 / LAW-分条制度 / TABLE-表格为主 / GENERAL-普通文章；空=自动判定")
+            @RequestParam(required = false) String docType) throws Exception {
 
         if (file == null || file.isEmpty()) {
             throw new IllegalArgumentException("文件为空");
@@ -188,6 +190,7 @@ public class KnowledgeController extends BaseController {
         req.setUrl(url);
         req.setPublishDate(publishDate);
         req.setSourceType(sourceType);
+        req.setDocType(docType);
 
         Integer userId = knowledgeAccessGuard.currentUserId();
         // 文件名取原始名（展示与落盘都用它）；内容以字节数组一次性读完，后续全在内存里

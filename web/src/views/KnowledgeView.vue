@@ -96,7 +96,7 @@
         :data-source="dataSource"
         :loading="loading"
         :pagination="pagination"
-        :scroll="{ x: 1160 }"
+        :scroll="{ x: 1260 }"
         row-key="id"
         @change="onTableChange"
       >
@@ -114,6 +114,12 @@
           <template v-else-if="column.key === 'category'">
             <a-tag v-if="record.category">{{ record.category }}</a-tag>
             <span v-else class="muted">{{ t('knowledge.uncategorized') }}</span>
+          </template>
+
+          <template v-else-if="column.key === 'docType'">
+            <a-tag :color="record.declaredType ? 'green' : 'default'">
+              {{ docTypeLabelOf(record.docType) }}
+            </a-tag>
           </template>
 
           <template v-else-if="column.key === 'base'">
@@ -190,6 +196,16 @@
             :placeholder="t('knowledge.categoryPlaceholder')"
             allow-clear
           />
+        </a-form-item>
+
+        <a-form-item :label="t('knowledge.docType')">
+          <a-select
+            v-model:value="uploadForm.docType"
+            :options="docTypeOptions"
+            :placeholder="t('knowledge.docTypePlaceholder')"
+            allow-clear
+          />
+          <div class="muted small">{{ t('knowledge.docTypeTip') }}</div>
         </a-form-item>
 
         <a-form-item :label="t('knowledge.targetBase')">
@@ -386,23 +402,49 @@ const defaultBaseId = computed<number | undefined>(() => {
 })
 
 /**
- * 下拉选项带上「归属 + 切块方式」标注。
+ * 下拉选项只标「归属」，不标切块方式。
  *
- * 切法不是在这里选的，是库自身的配置（`sys_knowledge_base.chunkMethod`）：
- * 文档落进哪个库，就按那个库的方法切。把方法标在选项里，是为了让人一眼确认
- * 「传进去会怎么切」，不用再去别处查库配置。
- * `chunkMethod` 正常不会为空（表默认 AUTO），这里仍兜一层，避免显示成空括号。
+ * 切法、块长这些是程序里的内部概念（AGENTS.md §1：对所有人不可见，含管理员），
+ * 这里只需要让人分清"公共库 / 我的私有库"。
  */
 const uploadBaseOptions = computed(() =>
   writableBases.value.map((b) => {
-    const method = b.chunkMethod || 'AUTO'
     const suffix = t(
       b.scope === 'shared' ? 'knowledge.baseOptionShared' : 'knowledge.baseOptionPrivate',
-      { method },
     )
     return { value: b.id, label: `${b.name}${suffix}` }
   }),
 )
+
+/**
+ * 资料形态选项（2026-12-02）：用大白话，不用 QA / LAW 这类术语。
+ *
+ * 用户不需要知道"切法"是什么，只需要回答"这份文件长什么样"。
+ * 默认不选（走自动判定）——不确定就留空，系统自己判。
+ */
+const docTypeOptions = computed(() => [
+  { value: 'QA', label: t('knowledge.docTypeQa') },
+  { value: 'LAW', label: t('knowledge.docTypeLaw') },
+  { value: 'TABLE', label: t('knowledge.docTypeTable') },
+  { value: 'GENERAL', label: t('knowledge.docTypeGeneral') },
+])
+
+/** 枚举值 → 大白话；ONE 对用户就是"普通文章"（短到不用分），未记录单独提示 */
+function docTypeLabelOf(value?: string): string {
+  switch (value) {
+    case 'QA':
+      return t('knowledge.docTypeQa')
+    case 'LAW':
+      return t('knowledge.docTypeLaw')
+    case 'TABLE':
+      return t('knowledge.docTypeTable')
+    case 'GENERAL':
+    case 'ONE':
+      return t('knowledge.docTypeGeneral')
+    default:
+      return t('knowledge.docTypeUnknown')
+  }
+}
 
 const uploadBaseTip = computed(() => {
   if (userStore.isAdmin) {
@@ -458,6 +500,7 @@ const columns = computed<TableColumnsType>(() => {
   const base: TableColumnsType = [
     { title: t('knowledge.columnTitle'), dataIndex: 'title', key: 'title', width: 260 },
     { title: t('knowledge.category'), dataIndex: 'category', key: 'category', width: 120, align: 'center' },
+    { title: t('knowledge.columnDocType'), dataIndex: 'docType', key: 'docType', width: 100, align: 'center' },
     { title: t('knowledge.columnBase'), dataIndex: 'kbId', key: 'base', width: 150, align: 'center' },
     { title: t('knowledge.status'), dataIndex: 'status', key: 'status', width: 100, align: 'center' },
     { title: t('knowledge.charCountLabel'), dataIndex: 'charCount', key: 'charCount', width: 90, align: 'center' },
@@ -501,11 +544,14 @@ const uploadForm = reactive<{
   kbId: number | undefined
   url: string
   publishDate: string | undefined
+  /** 资料形态：QA/LAW/TABLE/GENERAL；undefined = 自动判定 */
+  docType: string | undefined
 }>({
   category: '',
   kbId: undefined,
   url: '',
   publishDate: undefined,
+  docType: undefined,
 })
 
 function openUpload() {
@@ -513,6 +559,7 @@ function openUpload() {
   uploadForm.kbId = defaultBaseId.value
   uploadForm.url = ''
   uploadForm.publishDate = undefined
+  uploadForm.docType = undefined
   selectedFile.value = null
   fileList.value = []
   uploadVisible.value = true
@@ -559,6 +606,7 @@ async function handleIngest() {
       kbId: uploadForm.kbId,
       url: uploadForm.url || undefined,
       publishDate: uploadForm.publishDate,
+      docType: uploadForm.docType,
     })
     if (created.code === 200) {
       message.success(

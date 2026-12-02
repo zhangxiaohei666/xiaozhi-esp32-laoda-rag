@@ -2,6 +2,7 @@ package com.xiaozhi.knowledge;
 
 import com.xiaozhi.ai.rag.DocumentFormats;
 import com.xiaozhi.ai.rag.DocumentIngestService;
+import com.xiaozhi.ai.rag.KnowledgeChunker;
 import com.xiaozhi.ai.rag.QdrantRagService;
 import com.xiaozhi.common.exception.OperationFailedException;
 import com.xiaozhi.common.exception.ResourceNotFoundException;
@@ -201,7 +202,7 @@ public class KnowledgeIngestAppService {
         DocumentIngestService.IngestOptions options = new DocumentIngestService.IngestOptions(
                 docId, contentHash, storedPath,
                 request.getUrl(), userId, scope, request.getCategory(), request.getPublishDate(), kbId,
-                kb.getChunkMethod());
+                kb.getChunkMethod(), request.getDocType());
         DocumentIngestService.IngestResult result;
         try {
             result = documentIngestService.ingest(fileName, content, options);
@@ -224,7 +225,7 @@ public class KnowledgeIngestAppService {
 
         // ⑦ 成功：写分块目录 + 更新账本
         knowledgeDocService.replaceChunks(docId, buildChunkRows(result, docId));
-        knowledgeDocService.markSuccess(docId, result.charCount(), result.chunkCount(), storedPath);
+        knowledgeDocService.markSuccess(docId, result.charCount(), result.chunkCount(), storedPath, result.docType());
 
         Map<String, Object> data = new LinkedHashMap<>();
         data.put("id", docId);
@@ -290,6 +291,10 @@ public class KnowledgeIngestAppService {
         //
         // 切法同理：重建要按**文档所属库**的 chunkMethod 切，不能按默认库。
         // 库被删或查不到时传 null（切块器按 AUTO 处理），不会因缺库而失败。
+        //
+        // 形态（2026-12-02）：沿用账本里**用户当时选的** declaredType，不能重新自动判定——
+        // 重切是"按用户上次的选择再跑一遍"，不是"重新猜一次"。用户没选过则为 null，
+        // 此时自然会回到自动判定，行为与改造前一致。
         long docKbId = doc.getKbId() == null ? KnowledgeDocBO.DEFAULT_KB_ID : doc.getKbId();
         KnowledgeBaseBO docKb = knowledgeBaseService.get(docKbId);
         String chunkMethod = docKb == null ? null : docKb.getChunkMethod();
@@ -297,7 +302,7 @@ public class KnowledgeIngestAppService {
                 docId, doc.getContentHash(), filePath,
                 doc.getUrl(), doc.getUserId(), doc.getScope(), doc.getCategory(),
                 doc.getPublishDate() == null ? null : doc.getPublishDate().toString(),
-                docKbId, chunkMethod);
+                docKbId, chunkMethod, doc.getDeclaredType());
 
         long begin = System.currentTimeMillis();
         DocumentIngestService.IngestResult result;
@@ -312,7 +317,7 @@ public class KnowledgeIngestAppService {
 
         knowledgeDocService.replaceChunks(docId, buildChunkRows(result, docId));
         // 第四个参数传账本原路径：重建不落盘，路径不会变
-        knowledgeDocService.markSuccess(docId, result.charCount(), result.chunkCount(), filePath);
+        knowledgeDocService.markSuccess(docId, result.charCount(), result.chunkCount(), filePath, result.docType());
 
         Map<String, Object> data = new LinkedHashMap<>();
         data.put("id", docId);
@@ -415,6 +420,8 @@ public class KnowledgeIngestAppService {
         doc.setHashVersion(KnowledgeDocBO.HASH_VERSION_CURRENT);
         doc.setTitle(stripExtension(fileName));
         doc.setCategory(blankTo(req.getCategory(), header.category()));
+        // 用户声明的形态（2026-12-02）：规范化成枚举名后存；不合法或没传一律 null（自动判定）
+        doc.setDeclaredType(normalizeDocType(req.getDocType()));
         doc.setScope(scope);
         doc.setSourceType(resolveSourceType(req.getSourceType()));
         doc.setFileName(fileName);
@@ -422,6 +429,17 @@ public class KnowledgeIngestAppService {
         doc.setPublishDate(parseDate(blankTo(req.getPublishDate(), header.publishDate())));
         doc.setUserId(ownerId);
         return doc;
+    }
+
+    /**
+     * 把前端传来的形态名规范化成枚举名（大写）；空 / 未知一律返回 null（= 自动判定）。
+     *
+     * <p>不抛异常：用户手里是文件、不是枚举名，传脏了不该让上传失败——
+     * 交给切块器按自动处理即可。
+     */
+    private static String normalizeDocType(String raw) {
+        KnowledgeChunker.DocType type = KnowledgeChunker.DocType.parse(raw);
+        return type == null ? null : type.name();
     }
 
     /**

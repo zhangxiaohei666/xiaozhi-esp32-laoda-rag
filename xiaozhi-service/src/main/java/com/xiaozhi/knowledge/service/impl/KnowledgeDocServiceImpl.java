@@ -84,7 +84,7 @@ public class KnowledgeDocServiceImpl implements KnowledgeDocService {
     }
 
     @Override
-    public void markSuccess(Long id, int charCount, int chunkCount, String filePath) {
+    public void markSuccess(Long id, int charCount, int chunkCount, String filePath, String docType) {
         KnowledgeDocDO update = new KnowledgeDocDO();
         update.setId(id);
         update.setCharCount(charCount);
@@ -93,6 +93,10 @@ public class KnowledgeDocServiceImpl implements KnowledgeDocService {
         update.setErrorMsg("");
         if (StringUtils.hasText(filePath)) {
             update.setFilePath(filePath);
+        }
+        // 实际使用的形态（自动判定或用户指定）；0 块时为空，保持原值
+        if (StringUtils.hasText(docType)) {
+            update.setDocType(docType);
         }
         docMapper.updateById(update);
     }

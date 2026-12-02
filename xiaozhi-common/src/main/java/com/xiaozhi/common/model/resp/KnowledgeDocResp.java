@@ -40,6 +40,12 @@ public class KnowledgeDocResp {
     @Schema(description = "归类")
     private String category;
 
+    @Schema(description = "用户声明的形态：QA/LAW/TABLE/GENERAL；空=自动判定")
+    private String declaredType;
+
+    @Schema(description = "实际使用的形态；空=历史数据未记录")
+    private String docType;
+
     @Schema(description = "可见性：private-仅本人 / shared-所有人")
     private String scope;
 

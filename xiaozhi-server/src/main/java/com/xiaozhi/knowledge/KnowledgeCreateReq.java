@@ -29,6 +29,17 @@ public class KnowledgeCreateReq {
     private String category;
 
     /**
+     * 资料形态（2026-12-02 加）：用户上传时选的"这份资料长什么样"。
+     *
+     * <p>取值：{@code QA}（一问一答）/ {@code LAW}（分条制度）/ {@code TABLE}（表格为主）
+     * / {@code GENERAL}（普通文章）。<b>可空，空 = 交给系统自动判定</b>，
+     * 老前端不传也照常工作；未知值同样按自动处理，不报错。
+     *
+     * <p>这不是"切法配置"：它只回答"这是什么形态"，用哪套切法由程序按形态定死。
+     */
+    private String docType;
+
+    /**
      * 可见性。
      *
      * @deprecated 2026-12-01 起<b>服务端不再读这个字段</b>：可见性由所属库的 scope 决定。

@@ -25,7 +25,7 @@ export interface KnowledgeBase {
   scope: KnowledgeScope
   /** 归属人；公共库为 0 */
   ownerId: number
-  /** 切块方法：AUTO / NAIVE / GENERAL / LAW / QA / TABLE / ONE */
+  /** 后处理方式：AUTO / OVERLAP（2026-12-02 更名，旧值 NAIVE 等价）。不是"切法"本身 */
   chunkMethod: string
   chunkTokenNum?: number
   /** 重叠字符数（非 token） */
@@ -48,6 +48,10 @@ export interface KnowledgeDoc {
   contentHash?: string
   title: string
   category?: string
+  /** 用户上传时声明的形态：QA/LAW/TABLE/GENERAL；空=自动判定 */
+  declaredType?: string
+  /** 实际使用的形态；空=历史数据未记录 */
+  docType?: string
   /** 冗余展示字段：与所属库的 scope 同步写入 */
   scope: KnowledgeScope
   sourceType: string
@@ -93,6 +97,8 @@ export interface KnowledgeCreatePayload {
   url?: string
   /** yyyy-MM-dd */
   publishDate?: string
+  /** 资料形态：QA/LAW/TABLE/GENERAL；不传=自动判定 */
+  docType?: string
 }
 
 /** 创建成功后返回 */

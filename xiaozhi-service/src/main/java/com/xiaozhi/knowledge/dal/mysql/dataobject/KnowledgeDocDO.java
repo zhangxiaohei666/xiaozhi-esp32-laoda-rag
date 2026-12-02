@@ -76,6 +76,17 @@ public class KnowledgeDocDO extends BaseDO {
 
     private String title;
     private String category;
+
+    /**
+     * 用户声明的资料形态（2026-12-02，V99 加）：QA / LAW / TABLE / GENERAL；null = 自动判定。
+     *
+     * <p>与 {@link #docType} 的分工：这个记"用户说的"，下面那个记"实际用的"。
+     */
+    private String declaredType;
+
+    /** 实际使用的形态（自动判定或用户指定）；null = 历史数据，下次重切写入。 */
+    private String docType;
+
     private String scope;
     private String sourceType;
     private String fileName;

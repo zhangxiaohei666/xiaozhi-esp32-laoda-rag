@@ -487,6 +487,57 @@ class KnowledgeChunkerTest {
         assertThat(text.chars().filter(ch -> ch == '\t').count()).isEqualTo(30);
     }
 
+    // ============================================================ 用户声明形态（2026-12-02）
+
+    @Test
+    @DisplayName("强制类型覆盖自动判定：8 行「第X条」默认 LAW，强制 GENERAL 后按 GENERAL 标记")
+    void forcedTypeOverridesClassification() {
+        StringBuilder sb = new StringBuilder();
+        for (int i = 1; i <= 8; i++) {
+            sb.append("第").append(i).append("条 为规范管理，特制定本条规定内容。\n");
+        }
+        String text = sb.toString();
+
+        // 先确认这段文本自动判定确实是 LAW，否则这条测试没有区分力
+        assertThat(KnowledgeChunker.classify(KnowledgeChunker.prepare(text)))
+                .isEqualTo(KnowledgeChunker.DocType.LAW);
+
+        KnowledgeChunker.Plan forced =
+                KnowledgeChunker.plan(text, "测试制度", KnowledgeChunker.DocType.GENERAL);
+
+        assertThat(forced.docType()).isEqualTo(KnowledgeChunker.DocType.GENERAL);
+        assertThat(forced.chunks()).isNotEmpty();
+        // 每块都带 GENERAL 标记，说明走的是通用切法而非 LAW 分条
+        assertThat(forced.chunks()).allSatisfy(c ->
+                assertThat(c.docType()).isEqualTo(KnowledgeChunker.DocType.GENERAL));
+    }
+
+    @Test
+    @DisplayName("强制类型为 null 时与不传完全一致（188 块基线不受影响）")
+    void forcedNullEqualsLegacyPath() {
+        String md = "# 图书馆规则\n\n## 开放时间\n\n周一至周五 8:00-22:00，周末 9:00-21:00。\n\n"
+                + "## 借阅\n\n本科生可借 30 天，研究生可借 60 天，逾期每天罚款 0.1 元。\n";
+        KnowledgeChunker.Plan legacy = KnowledgeChunker.plan(md, "");
+        KnowledgeChunker.Plan nullForced = KnowledgeChunker.plan(md, "", (KnowledgeChunker.DocType) null);
+
+        assertThat(nullForced.docType()).isEqualTo(legacy.docType());
+        assertThat(nullForced.chunks()).hasSameSizeAs(legacy.chunks());
+        for (int i = 0; i < legacy.chunks().size(); i++) {
+            assertThat(nullForced.chunks().get(i).text()).isEqualTo(legacy.chunks().get(i).text());
+        }
+    }
+
+    @Test
+    @DisplayName("DocType.parse 宽容：大小写/空格/空值/未知值都不抛异常")
+    void docTypeParseIsLenient() {
+        assertThat(KnowledgeChunker.DocType.parse(null)).isNull();
+        assertThat(KnowledgeChunker.DocType.parse("")).isNull();
+        assertThat(KnowledgeChunker.DocType.parse("   ")).isNull();
+        assertThat(KnowledgeChunker.DocType.parse("qa")).isEqualTo(KnowledgeChunker.DocType.QA);
+        assertThat(KnowledgeChunker.DocType.parse(" Law ")).isEqualTo(KnowledgeChunker.DocType.LAW);
+        assertThat(KnowledgeChunker.DocType.parse("UNKNOWN")).isNull();
+    }
+
     // ============================================================ 工具
 
     private static String repeat(String unit, int times) {
