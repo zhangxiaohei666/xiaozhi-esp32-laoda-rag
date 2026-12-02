@@ -51,8 +51,14 @@ public interface KnowledgeConvert {
     /** DO → BO（service 模块内部使用）。 */
     KnowledgeChunkBO toBO(KnowledgeChunkDO chunkDO);
 
-    /** BO → Resp（server 层出参）。{@code ownerName} 由 Controller 手动填充（要查用户表），这里忽略。 */
+    /**
+     * BO → Resp（server 层出参）。
+     *
+     * <p>{@code ownerName} 与 {@code kbName} 都由 Controller 手动填充
+     * （要查用户表 / 库表，BO 上没有这两个字段），这里忽略。
+     */
     @org.mapstruct.Mapping(target = "ownerName", ignore = true)
+    @org.mapstruct.Mapping(target = "kbName", ignore = true)
     KnowledgeDocResp toResp(KnowledgeDocBO docBO);
 
     /** BO → Resp（server 层出参）。 */

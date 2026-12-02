@@ -31,6 +31,16 @@ public class KnowledgeDocResp {
     @Schema(description = "所属知识库ID")
     private Long kbId;
 
+    /**
+     * 所属知识库名（2026-12-03 加）。
+     *
+     * <p>只有 {@code kbId} 时列表只能显示成「#7」这种裸 id，管理员看不出这堆资料
+     * 哪些在公共库、哪些在谁的私有库 —— 而"管资料归属"正是管理员的职责。
+     * 库被删或查不到时为空，前端回退显示库 id。
+     */
+    @Schema(description = "所属知识库名")
+    private String kbName;
+
     @Schema(description = "内容指纹，用于识别同一份内容")
     private String contentHash;
 

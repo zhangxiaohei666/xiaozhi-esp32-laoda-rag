@@ -94,6 +94,39 @@ public class KnowledgeAccessGuard {
     }
 
     /**
+     * 建库前的数量约束：<b>一个 owner 一个私有库</b>（2026-12-03）。
+     *
+     * <p>为什么要这条：库是权限容器，不是分类目录。分类靠文档上的 {@code category}，
+     * 不靠多建库。放开让用户建无限个私有库，结果是每个库里各有一份分类，
+     * 检索要跨库拼、列表要跨库读，复杂度全上来了，而用户并没有因此得到新能力。
+     *
+     * <p>管理员不受限：他要维护公共库，将来也可能需要按业务分多个公共库。
+     *
+     * <p>落点在 Guard 而不是 Controller —— 与其余四条 assert 保持同一个判断入口，
+     * 以后要改数量策略（比如放宽到 3 个）只改这一个方法。
+     *
+     * @param ownerId 库的归属人（私有库=当前用户；公共库传 0）
+     * @param scope   shared / private
+     * @throws UnauthorizedException 普通用户已有一个私有库
+     */
+    public void assertCanAddBase(Integer ownerId, String scope) {
+        if (isAdmin()) {
+            return;
+        }
+        // 公共库本来就只有管理员能建，走到这里说明是私有库
+        if (!KnowledgeDocBO.SCOPE_PRIVATE.equalsIgnoreCase(scope)) {
+            return;
+        }
+        if (ownerId == null) {
+            throw new UnauthorizedException("匿名用户不能建库");
+        }
+        if (!knowledgeBaseService.privateKbIdsOf(ownerId).isEmpty()) {
+            throw new OperationFailedException(
+                    "每人只能有一个私有知识库，你已经有「我的私人资料」了");
+        }
+    }
+
+    /**
      * 能不能看某个库。公共库所有人可见，私有库仅库主，管理员全部可见。
      *
      * <p>无权时抛 404 而不是「无权」，不暴露这个库存在。

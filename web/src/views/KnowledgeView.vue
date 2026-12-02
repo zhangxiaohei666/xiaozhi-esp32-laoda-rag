@@ -123,7 +123,7 @@
           </template>
 
           <template v-else-if="column.key === 'base'">
-            <a-tag color="geekblue">{{ baseNameOf(record.kbId) }}</a-tag>
+            <a-tag color="geekblue">{{ record.kbName || baseNameOf(record.kbId) }}</a-tag>
           </template>
 
           <template v-else-if="column.key === 'status'">

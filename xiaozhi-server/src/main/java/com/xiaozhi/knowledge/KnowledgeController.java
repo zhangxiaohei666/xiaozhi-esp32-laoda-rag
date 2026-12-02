@@ -231,11 +231,31 @@ public class KnowledgeController extends BaseController {
                 Math.max(1, pageNo), Math.min(Math.max(1, pageSize), 200),
                 kbId, category, status, scope, keyword, ownerFilter)
                 .map(knowledgeConvert::toResp);
+        // 库名对所有角色都要填：普通用户也要看出"这篇在公共库还是我的私人库"
+        fillKbNames(result.getList());
         // 管理员看到全局列表，补上归属用户名，否则只有 userId 数字无法区分谁传的
         if (isAdmin) {
             fillOwnerNames(result.getList());
         }
         return ApiResponse.success(result);
+    }
+
+    /**
+     * 填充所属库名。
+     *
+     * <p>只有 {@code kbId} 时列表只能显示「#7」这种裸 id，用户和管理员都看不出
+     * 这篇资料在公共库还是在谁的私有库。库的数量是个位数到十几，逐个走
+     * {@link KnowledgeBaseService#get(Long)} 命中库缓存，不构成 N+1 压力。
+     */
+    private void fillKbNames(List<KnowledgeDocResp> records) {
+        for (KnowledgeDocResp record : records) {
+            if (record.getKbId() != null) {
+                var kb = knowledgeBaseService.get(record.getKbId());
+                if (kb != null) {
+                    record.setKbName(kb.getName());
+                }
+            }
+        }
     }
 
     /** 管理员列表填充归属用户名：逐个走 {@link UserService#getBO} 命中用户缓存，数据量小不构成 N+1 压力。 */
@@ -335,12 +355,17 @@ public class KnowledgeController extends BaseController {
                 : KnowledgeDocBO.SCOPE_PRIVATE;
         knowledgeAccessGuard.assertCanCreateScope(scope);
 
+        // 一个 owner 一个私有库（管理员不受限）。库是权限容器不是分类目录，
+        // 分类走文档上的 category 字段，不靠多建库。
+        Integer ownerIdForNewBase = KnowledgeDocBO.SCOPE_SHARED.equalsIgnoreCase(scope)
+                ? KnowledgeBaseBO.OWNER_PUBLIC : userId;
+        knowledgeAccessGuard.assertCanAddBase(ownerIdForNewBase, scope);
+
         KnowledgeBaseBO bo = new KnowledgeBaseBO();
         bo.setName(req.getName().trim());
         bo.setScope(scope);
         // 公共库的归属人固定 0（无主），私有库挂到当前用户
-        bo.setOwnerId(KnowledgeDocBO.SCOPE_SHARED.equalsIgnoreCase(scope)
-                ? KnowledgeBaseBO.OWNER_PUBLIC : userId);
+        bo.setOwnerId(ownerIdForNewBase);
         bo.setDescription(req.getDescription());
         bo.setChunkMethod(req.getChunkMethod());
         bo.setChunkTokenNum(req.getChunkTokenNum());

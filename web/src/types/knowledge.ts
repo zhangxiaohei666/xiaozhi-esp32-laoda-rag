@@ -44,6 +44,8 @@ export interface KnowledgeDoc {
   id: number
   /** 所属知识库 id（可见性、切法都跟着它走） */
   kbId?: number
+  /** 所属知识库名（后端填充；为空时前端回退显示库 id，如「#7」） */
+  kbName?: string
   /** 内容指纹（去重标识，跨环境同步用它匹配） */
   contentHash?: string
   title: string
