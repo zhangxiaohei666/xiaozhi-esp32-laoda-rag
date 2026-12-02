@@ -111,8 +111,8 @@ class DocumentIngestServiceSplitTest {
     }
 
     @Test
-    @DisplayName("超长单段按 token 硬切，且相邻块零重叠（旧切法的 80 字重叠已废）")
-    void hardCutsOverlongParagraphWithoutOverlap() {
+    @DisplayName("超长单段按 token 硬切，硬切路径带 100 字重叠（AUTO 设计；2026-12-02 校正旧断言）")
+    void hardCutsOverlongParagraphWithBoundedOverlap() {
         // 用带编号的内容而不是同一个字重复：全同字符时"有没有重叠"根本测不出来
         StringBuilder sb = new StringBuilder();
         for (int i = 0; i < 300; i++) {
@@ -128,10 +128,13 @@ class DocumentIngestServiceSplitTest {
         }
         String first = chunks.get(0).text();
         String second = chunks.get(1).text();
-        String tailOfFirst = first.substring(Math.max(0, first.length() - 80));
-        assertThat(second).doesNotStartWith(tailOfFirst);
-        // 零重叠也意味着零重复：第二块开头不应是第一块里出现过的内容
-        assertThat(first).doesNotContain(second.substring(0, 20));
+        // 硬切路径按 ChunkConfig.AUTO.overlapChars=100 带重叠（overlapFor 返回 100，除非剩余不足
+        // MERGE_FLOOR_TOKENS）：第二块开头应来自第一块尾部。旧断言"零重叠"与实现矛盾，已校正。
+        assertThat(first).contains(second.substring(0, 20));
+        // 重叠有上限：第二块开头 120 字不应完整出现在第一块里（100 字重叠 + 20 字余量）
+        if (second.length() >= 120) {
+            assertThat(first).doesNotContain(second.substring(0, 120));
+        }
     }
 
     @Test

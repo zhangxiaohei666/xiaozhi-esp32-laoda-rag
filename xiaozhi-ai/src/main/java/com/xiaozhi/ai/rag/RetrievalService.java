@@ -731,7 +731,7 @@ public class RetrievalService {
         if (documents.isEmpty()) {
             return "";
         }
-        // 同篇相邻块的重叠裁剪（2026-12-01 阶段 3）：NAIVE 切法的块带 100 字重叠，
+        // 同篇相邻块的重叠裁剪（2026-12-01 阶段 3）：OVERLAP 切法的块带 100 字重叠，
         // 相邻两块同时召回会把同一段话念两遍、白占预算。必须先剥 heading 再比对（那时才是纯正文），
         // 否则两块 heading 不同，永远比不到重叠。
         List<String> bodies = new ArrayList<>(documents.size());

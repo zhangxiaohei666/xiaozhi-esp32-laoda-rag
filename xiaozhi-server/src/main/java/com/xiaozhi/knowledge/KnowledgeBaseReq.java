@@ -25,8 +25,8 @@ public class KnowledgeBaseReq {
     /**
      * 切法。不传按 {@code AUTO}（沿用老的自动判类型，存量块不变）。
      *
-     * <p>可选值：AUTO / TABLE / LAW / QA / ONE / GENERAL / NAIVE。
-     * 传了非 AUTO 的值，该库的文档就按这个切法切，不再猜。
+     * <p>可选值只有 AUTO / OVERLAP（旧值 NAIVE 等价，其他值一律回退 AUTO）。
+     * TABLE / LAW / QA / ONE / GENERAL 是切块时自动判定的文档类型，不是可填的值。
      */
     private String chunkMethod;
 

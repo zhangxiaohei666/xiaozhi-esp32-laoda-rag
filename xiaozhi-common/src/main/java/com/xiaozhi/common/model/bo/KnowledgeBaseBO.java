@@ -48,7 +48,7 @@ public class KnowledgeBaseBO {
     /** 归属人；公共库为 0。 */
     private Integer ownerId;
 
-    /** AUTO / TABLE / LAW / QA / ONE / GENERAL / NAIVE */
+    /** 切法：AUTO / OVERLAP（旧值 NAIVE 兼容）。TABLE/LAW/QA/ONE/GENERAL 是自动判定的文档类型，不是这里可填的值 */
     private String chunkMethod;
 
     private Integer chunkTokenNum;

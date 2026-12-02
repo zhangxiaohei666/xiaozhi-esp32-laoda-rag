@@ -16,7 +16,7 @@ import static org.assertj.core.api.Assertions.assertThat;
  *
  * <p><b>为什么值得测</b>：
  * <ul>
- *   <li>重叠裁剪是 NAIVE 切法的配套。NAIVE 把前块尾巴复制到后块开头（100 字），
+ *   <li>重叠裁剪是 OVERLAP 切法的配套。OVERLAP 把前块尾巴复制到后块开头（100 字），
  *       两块同时召回就会把同一段话念两遍。裁多了伤正文、裁少了白占预算，边界必须钉死。</li>
  *   <li>渲染格式被 {@code knowledge_search_deep} 的四条件门用正则依赖（首行必须以
  *       「知识库命中」开头、分数必须是两位小数），改结构就会让 deep 全线失效。</li>

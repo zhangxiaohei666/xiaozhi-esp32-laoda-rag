@@ -333,7 +333,7 @@ public final class KnowledgeChunker {
         if (config == null || config.isAuto()) {
             return plan(rawText, fallbackTitle);
         }
-        return planNaive(rawText, fallbackTitle, config);
+        return planOverlap(rawText, fallbackTitle, config);
     }
 
     /** 带切法配置的切块。 */
@@ -342,22 +342,22 @@ public final class KnowledgeChunker {
     }
 
     /**
-     * NAIVE 切法：先用 AUTO 切出基础块，再做两项后处理。
+     * OVERLAP 切法（2026-12-02 更名前叫 NAIVE）：先用 AUTO 切出基础块，再做两项后处理。
      *
      * <p>为什么不把 config 渗进每个 {@code splitXxx}：那会让 AUTO 的每条分支都多一个判断，
      * 一旦某个分支写错，存量 188 块就跟着变。独立路径的代价是少复用一点代码，
-     * 换来的是"NAIVE 出问题绝不影响 AUTO"。
+     * 换来的是"OVERLAP 出问题绝不影响 AUTO"。
      *
      * <p>本版实现的差异（相对 AUTO）：
      * <ol>
      *   <li><b>首块合并</b>：AUTO 的二次合并要求同 heading，LAW 的碎首块因此留在原地；
-     *       NAIVE 允许首块跨标题吸收次块。</li>
-     *   <li><b>正常路径重叠</b>：AUTO 的重叠只在超长硬切里生效；NAIVE 让相邻同标题块
+     *       OVERLAP 允许首块跨标题吸收次块。</li>
+     *   <li><b>正常路径重叠</b>：AUTO 的重叠只在超长硬切里生效；OVERLAP 让相邻块
      *       共享前一块的尾部。</li>
      * </ol>
      * 软目标与分隔符可配本版未实现，理由见《RAG切块改造实施记录》阶段 2。
      */
-    private static Plan planNaive(String rawText, String fallbackTitle, ChunkConfig cfg) {
+    private static Plan planOverlap(String rawText, String fallbackTitle, ChunkConfig cfg) {
         Plan base = plan(rawText, fallbackTitle);
         List<Chunk> chunks = base.chunks();
         if (cfg.mergeFirstFragment()) {
@@ -374,7 +374,7 @@ public final class KnowledgeChunker {
      *
      * <p>对应《RAG切块与注入最终修改方案》的 3a。AUTO 的 {@link #mergeSmall} 已经做过一遍合并，
      * 但它要求同 heading（LAW/TABLE/ONE），所以"首块 41 token、次块 459 token"这种
-     * 明明装得下、只是跨了标题的情况会留下一个碎片首块。NAIVE 只对第 0、1 块放开这一条。
+     * 明明装得下、只是跨了标题的情况会留下一个碎片首块。OVERLAP 只对第 0、1 块放开这一条。
      *
      * <p>只动首块：中部碎片由 {@code mergeSmall} 处理，尾部碎片没有"下一块"可并。
      */

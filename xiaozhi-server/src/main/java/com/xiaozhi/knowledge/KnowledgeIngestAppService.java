@@ -196,7 +196,7 @@ public class KnowledgeIngestAppService {
         }
 
         // ⑥ 解析 → 切块 → 向量化 → 写 Qdrant
-        //    2026-12-01：切法跟着库走。库的 chunkMethod 决定用 AUTO 还是 NAIVE，
+        //    2026-12-01：切法跟着库走。库的 chunkMethod 决定用 AUTO 还是 OVERLAP（旧值 NAIVE 等价），
         //    这是"切法挂在库上"的开关点——在此之前该字段只存不读。
         DocumentIngestService.IngestOptions options = new DocumentIngestService.IngestOptions(
                 docId, contentHash, storedPath,

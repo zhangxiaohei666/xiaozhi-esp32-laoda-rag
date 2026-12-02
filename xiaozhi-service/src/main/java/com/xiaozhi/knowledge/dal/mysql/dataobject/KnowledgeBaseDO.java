@@ -71,7 +71,7 @@ public class KnowledgeBaseDO extends BaseDO {
     /** 归属人；公共库为 {@link #OWNER_PUBLIC}。 */
     private Integer ownerId;
 
-    /** 切法：AUTO / TABLE / LAW / QA / ONE / GENERAL / NAIVE。 */
+    /** 切法：AUTO / OVERLAP（旧值 NAIVE 兼容）；TABLE/LAW/QA/ONE/GENERAL 是自动判定的文档类型，不是可填值。 */
     private String chunkMethod;
 
     /** 块目标 token。{@code AUTO} 忽略此列。 */

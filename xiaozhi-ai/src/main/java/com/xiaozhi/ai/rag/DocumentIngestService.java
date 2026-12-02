@@ -515,7 +515,7 @@ public class DocumentIngestService {
      * 带切法名的切块（2026-12-01 加）。
      *
      * <p>{@code chunkMethod} 为 null / AUTO 时走 {@link KnowledgeChunker#plan(String, String)} 老路径；
-     * NAIVE 走 {@code plan(text, title, ChunkConfig.NAIVE)}。
+     * OVERLAP 走 {@code plan(text, title, ChunkConfig.OVERLAP)}（旧值 NAIVE 等价）。
      */
     static List<Chunk> split(String text, String fallbackTitle, String chunkMethod) {
         KnowledgeChunker.Plan plan = KnowledgeChunker.plan(text, fallbackTitle, ChunkConfig.of(chunkMethod));

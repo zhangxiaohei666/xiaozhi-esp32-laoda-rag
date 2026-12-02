@@ -11,10 +11,10 @@ package com.xiaozhi.ai.rag;
  * 那些常量的原值，{@code plan(text, title, AUTO)} 直接走老路径，不经过任何新分支。
  * 这条是硬约束——188 块是全部历史评测的锚点。
  *
- * <p><b>NAIVE 只给新建库用</b>：存量库恒为 AUTO，新切法出问题只影响新库，
+ * <p><b>OVERLAP 只给新建库用</b>：存量库恒为 AUTO，新切法出问题只影响新库，
  * 回退只需把库的 {@code chunkMethod} 改回 AUTO 再重建。
  *
- * @param method             切法名：AUTO / NAIVE（其他值一律回退 AUTO，不静默换切法）
+ * @param method             切法名：AUTO / OVERLAP（其他值一律回退 AUTO，不静默换切法）
  * @param chunkTokens        目标块长（token）；512 是 RAGFlow 出厂默认
  * @param overlapChars       相邻块共享的尾部长度（字符）；AUTO 只在硬切路径生效
  * @param softTarget         true = 块大小是"目标"而非"硬上限"，不可分割的长段允许超
@@ -38,13 +38,20 @@ public record ChunkConfig(
     public static final ChunkConfig AUTO = new ChunkConfig("AUTO", 512, 100, false, false, 128);
 
     /**
-     * 学 RAGFlow 的新切法：软目标 + 正常路径重叠 + 首块合并。
+     * 带块间重叠的切法：软目标 + 正常路径重叠 + 首块合并。
+     *
+     * <p><b>为什么叫 OVERLAP</b>（2026-12-02 更名，原名 NAIVE）：真正全局生效的差异只有
+     * "正常路径重叠"（每块头部补前块尾部 100 字），首块合并只动第 0、1 块，软目标本版未实现。
+     * 原名借自 RAGFlow 的 {@code naive.py}，但那边的 naive 是"通用文本顺序切"，
+     * 对应的是 {@link #AUTO}，不是这里——叫 NAIVE 属于名实不符。
      *
      * <p>与 AUTO 的差异只有这三项（表格上下文 128、目标 512 与 AUTO 相同）。
      * 分隔符可配这条本版未实现，理由见实施记录：当前语料的分隔符就是句末标点，
      * 可配化没有可观测收益，等真有非中文语料再加。
+     *
+     * <p>旧值 {@code NAIVE} 仍被 {@link #of} 接受，指向同一个配置（兼容更名前入库的库）。
      */
-    public static final ChunkConfig NAIVE = new ChunkConfig("NAIVE", 512, 100, true, true, 128);
+    public static final ChunkConfig OVERLAP = new ChunkConfig("OVERLAP", 512, 100, true, true, 128);
 
     /** 按库表 {@code chunkMethod} 取配置；未知值回退 AUTO。 */
     public static ChunkConfig of(String method) {
@@ -52,7 +59,9 @@ public record ChunkConfig(
             return AUTO;
         }
         return switch (method.trim().toUpperCase()) {
-            case "NAIVE" -> NAIVE;
+            case "OVERLAP" -> OVERLAP;
+            // 2026-12-02 更名前的旧值：语义完全等价，保留兼容，避免老库读不到配置
+            case "NAIVE" -> OVERLAP;
             default -> AUTO;
         };
     }
