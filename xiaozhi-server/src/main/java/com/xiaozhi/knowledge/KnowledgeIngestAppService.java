@@ -295,7 +295,16 @@ public class KnowledgeIngestAppService {
         // 形态（2026-12-02）：沿用账本里**用户当时选的** declaredType，不能重新自动判定——
         // 重切是"按用户上次的选择再跑一遍"，不是"重新猜一次"。用户没选过则为 null，
         // 此时自然会回到自动判定，行为与改造前一致。
-        long docKbId = doc.getKbId() == null ? KnowledgeDocBO.DEFAULT_KB_ID : doc.getKbId();
+        //
+        // ⚠️ 2026-12-03 修：kbId 为空**必须拒绝重建**，不许兜底成公共库 1。
+        //    兜底会把私人资料的分块写成公共库分块，所有用户都能检索到 —— 那是泄露。
+        //    正常上传已由 resolveTargetKb 保证库号非空，这里为空说明账本本身有问题，
+        //    宁可让用户看到"重建失败"，也不能悄悄写错库。
+        if (doc.getKbId() == null) {
+            throw new OperationFailedException(
+                    "该文档没有所属库，拒绝重建（避免写进公共库）: docId=" + docId);
+        }
+        long docKbId = doc.getKbId();
         KnowledgeBaseBO docKb = knowledgeBaseService.get(docKbId);
         String chunkMethod = docKb == null ? null : docKb.getChunkMethod();
         DocumentIngestService.IngestOptions options = new DocumentIngestService.IngestOptions(

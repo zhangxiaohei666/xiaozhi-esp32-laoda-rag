@@ -168,7 +168,7 @@
       :title="t('knowledge.uploadTitle')"
       :confirm-loading="ingesting"
       :ok-text="t('knowledge.startIngest')"
-      :ok-button-props="{ disabled: !selectedFile }"
+      :ok-button-props="{ disabled: !canSubmitUpload }"
       @ok="handleIngest"
     >
       <a-alert type="info" show-icon :message="t('knowledge.uploadTip')" style="margin-bottom: 16px" />
@@ -190,20 +190,18 @@
           <div class="muted small">{{ t('knowledge.fileTip') }}</div>
         </a-form-item>
 
-        <a-form-item :label="t('knowledge.category')">
+        <a-form-item :label="t('knowledge.category')" required>
           <a-input
             v-model:value="uploadForm.category"
             :placeholder="t('knowledge.categoryPlaceholder')"
-            allow-clear
           />
         </a-form-item>
 
-        <a-form-item :label="t('knowledge.docType')">
+        <a-form-item :label="t('knowledge.docType')" required>
           <a-select
             v-model:value="uploadForm.docType"
             :options="docTypeOptions"
             :placeholder="t('knowledge.docTypePlaceholder')"
-            allow-clear
           />
           <div class="muted small">{{ t('knowledge.docTypeTip') }}</div>
         </a-form-item>
@@ -554,6 +552,16 @@ const uploadForm = reactive<{
   docType: undefined,
 })
 
+/**
+ * 「开始入库」按钮是否可用。
+ *
+ * 文件 + 分类 + 结构三样齐了才让点。分类与结构是必填项（需求方案 7 / 10），
+ * 这里先禁用一步，避免用户点了才弹提示。后端仍可空——那是给抓取脚本与旧前端的兜底。
+ */
+const canSubmitUpload = computed(
+  () => !!selectedFile.value && !!uploadForm.category.trim() && !!uploadForm.docType,
+)
+
 function openUpload() {
   uploadForm.category = ''
   uploadForm.kbId = defaultBaseId.value
@@ -594,6 +602,17 @@ function onRemoveFile() {
 
 async function handleIngest() {
   if (!selectedFile.value) {
+    return
+  }
+  // 必填校验（界面约束）：分类与结构都必须填，缺一个不让提交。
+  // 后端仍保持可空（null → 自动判定兜底），那是给抓取脚本与旧前端的兼容路径，
+  // 校验只落在界面，见《知识库切块入库-需求方案》方案 7 / 方案 10。
+  if (!uploadForm.category || !uploadForm.category.trim()) {
+    message.warning(t('knowledge.categoryRequired'))
+    return
+  }
+  if (!uploadForm.docType) {
+    message.warning(t('knowledge.docTypeRequired'))
     return
   }
   ingesting.value = true

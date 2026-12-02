@@ -94,13 +94,20 @@ public class KnowledgeAccessGuard {
     }
 
     /**
-     * 能不能看某个库。公共库所有人可见，私有库仅库主。
+     * 能不能看某个库。公共库所有人可见，私有库仅库主，管理员全部可见。
      *
      * <p>无权时抛 404 而不是「无权」，不暴露这个库存在。
+     *
+     * <p><b>管理员分支（2026-12-03 补）</b>：此前这里没有 isAdmin 判断，
+     * 管理员点开别人的私有库会抛 404，而 {@link #assertCanManageKb} 对管理员直接放行 ——
+     * 「能管却不能看」自相矛盾。管理员的职责是管理用户资料，看不到就无法管理，故对齐放开。
      */
     public void assertCanSeeKb(KnowledgeBaseBO kb, Integer userId) {
         if (kb == null) {
             throw new ResourceNotFoundException("知识库不存在");
+        }
+        if (isAdmin()) {
+            return;
         }
         if (kb.sharedScope()) {
             return;

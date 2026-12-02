@@ -246,7 +246,14 @@ public class DocumentIngestService {
             this(docId, contentHash, storedPath, sourceUrl, userId, scope, category, publishDate, 1L, "AUTO", null);
         }
 
-        /** 实际写进 payload 的库号：null 兜底成默认库。 */
+        /**
+         * 实际写进 payload 的库号：null 兜底成默认库 {@code 1}（公共库）。
+         *
+         * <p><b>这个兜底只服务于抓取器 / 批量导入</b>——它们的资料本来就该进公共库。
+         * <b>上传与重建不得依赖它</b>：上传走 {@code resolveTargetKb} 保证非空，
+         * 重建在 {@code KnowledgeIngestAppService.reindex} 已显式拒绝 kbId 为空的账本
+         * （2026-12-03），否则私人分块会被写成公共库分块 —— 直接泄露。
+         */
         public long kbIdOrDefault() {
             return kbId == null ? 1L : kbId;
         }

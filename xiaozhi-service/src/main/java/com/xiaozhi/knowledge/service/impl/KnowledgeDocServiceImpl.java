@@ -118,9 +118,11 @@ public class KnowledgeDocServiceImpl implements KnowledgeDocService {
         }
         KnowledgeDocDO update = new KnowledgeDocDO();
         update.setId(doc.getId());
-        // 元信息可能被用户改过（归类 / 可见性 / 链接 / 发布日期），一并更新
+        // 元信息可能被用户改过（归类 / 形态 / 可见性 / 链接 / 发布日期），一并更新
         update.setTitle(doc.getTitle());
         update.setCategory(doc.getCategory());
+        // 用户重传时可能换了一个形态：按本次声明的覆盖；传 null 表示他这轮没选，退回自动判定
+        update.setDeclaredType(doc.getDeclaredType());
         update.setScope(doc.getScope());
         update.setFileName(doc.getFileName());
         update.setUrl(doc.getUrl());
@@ -332,6 +334,8 @@ public class KnowledgeDocServiceImpl implements KnowledgeDocService {
         row.setHashVersion(bo.getHashVersion());
         row.setTitle(bo.getTitle());
         row.setCategory(bo.getCategory());
+        row.setDeclaredType(bo.getDeclaredType());
+        row.setDocType(bo.getDocType());
         row.setScope(bo.getScope());
         row.setSourceType(bo.getSourceType());
         row.setFileName(bo.getFileName());
