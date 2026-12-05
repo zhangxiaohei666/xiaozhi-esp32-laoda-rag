@@ -38,6 +38,51 @@ public class RagProperties {
 
     private Knowledge knowledge = new Knowledge();
 
+    private ForceRetrieval forceRetrieval = new ForceRetrieval();
+
+    private T1Tool t1Tool = new T1Tool();
+
+    /**
+     * 管道化检索（2026-12-05）：每轮对话由<b>代码</b>强制检索一次并注入 system message，
+     * 模型不再自己决定"要不要查"，只决定"查到的够不够、要不要深挖"。
+     *
+     * <p><b>为什么需要它</b>：Agentic 模式下触发率实测只有 53.9%，且模型判断不了
+     * "自己的知识是否过期/不准"，导致该查不查、查了编造。把"该不该查"交给代码更可靠，
+     * 而"查够了没"模型有依据（首行最高相似度），交给它合适。
+     *
+     * <p><b>默认 false</b>：与上线前行为逐字节一致；改完验证通过再开。
+     */
+    @Data
+    public static class ForceRetrieval {
+
+        /** 管道化总开关。true = 每轮强制检索并注入；false = 走 Agentic 老路径。 */
+        private boolean enabled = false;
+
+        /**
+         * 管道注入的超时预算（毫秒）。
+         *
+         * <p>注入是同步阻塞、挡在首字之前。内部串了 Qdrant 5s 与 rerank 2s 两处独立超时，
+         * 最坏叠加 7 秒，用户会以为卡死。这里给一个更紧的管道预算，超时按"未找到"降级。
+         */
+        private int timeoutMs = 1200;
+    }
+
+    /**
+     * 常规检索工具 {@code knowledge_search} 的注册开关（2026-12-05）。
+     *
+     * <p><b>为什么要关它</b>：管道化后该工具与管道路径调的是同一个 {@code doSearch}
+     * （{@code searchRaw} 与 {@code search} 仅在入口的寒暄门/改写上不同），
+     * 保留它等于同一件事做两遍。回滚时可打开此开关恢复 Agentic 行为。
+     *
+     * <p><b>默认 false（不注册）</b>。
+     */
+    @Data
+    public static class T1Tool {
+
+        /** true = 注册 {@code knowledge_search}；false = 模型看不到它（管道化的预期状态）。 */
+        private boolean enabled = false;
+    }
+
     /** 向量库连接参数。 */
     @Data
     public static class Qdrant {

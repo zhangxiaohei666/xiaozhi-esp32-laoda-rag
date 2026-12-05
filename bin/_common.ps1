@@ -219,6 +219,25 @@ function Start-XzService {
         return
     }
 
+    # ---- 从注册表显式注入敏感凭据（2026-12-04 补）----
+    # 为什么必须在这里注入，而不是只写在各 .run\start-*.ps1 里：
+    #   本脚本由 bin\all.ps1 调用，是 start-all.ps1 的实际启动路径；
+    #   而 .run\start-server.ps1 / start-dialogue.ps1 是「单独启动某个进程」时才用。
+    #   两条路径互不调用 → 只写在 .run\ 里时，走一键启动就完全拿不到这些凭据。
+    #   同时，用 setx / 系统属性设的变量只进注册表，已登录会话的环境块不会刷新，
+    #   子进程直接 System.getenv() 会拿到 null（表现为 embedding 401、邮箱验证码发不出）。
+    # 优先级：先 User，没有再用 Machine。
+    foreach ($__k in 'aliqwen-api', 'deepseek-api', 'EMAIL_SMTP_USERNAME', 'EMAIL_SMTP_PASSWORD') {
+        $__v = [Environment]::GetEnvironmentVariable($__k, 'User')
+        if (-not $__v) { $__v = [Environment]::GetEnvironmentVariable($__k, 'Machine') }
+        if ($__v) {
+            Set-Item -Path "Env:$__k" -Value $__v
+        } else {
+            Write-XzWarn "  $__k : 注册表里没找到，相关功能会失败"
+        }
+    }
+    Remove-Variable __k, __v -ErrorAction SilentlyContinue
+
     # 未设置时设备握手鉴权关闭，本地联调可用，生产部署必须设置
     if ($null -eq (Get-Item Env:XIAOZHI_DEVICE_AUTH_SECRET -ErrorAction SilentlyContinue)) {
         Write-XzWarn "未设置 XIAOZHI_DEVICE_AUTH_SECRET，$Name 的设备握手鉴权处于关闭状态"

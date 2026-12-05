@@ -36,6 +36,9 @@ public class LibraryPrepareCancelFunction implements ToolsGlobalRegistry.GlobalF
 
     private static final String TOOL_DESCRIPTION =
             "取消图书馆座位预约的【准备】工具：找到当前可取消的预约记录并生成待确认单，但【不真正取消】。"
+            + "【重要：取消属于写操作，仅管理员可用】当前用户不是管理员时，本工具与后续确认都会被拒绝。"
+            + "遇到拒绝不要反复重试，直接告诉用户「AI 只能帮你查询，取消预约请打开学习通 APP、"
+            + "图书馆微信公众号或图书馆网站的座位预约页面操作」。"
             + "调用后把返回内容念给用户，用户明确同意后再调用 library_confirm_action 真正取消。"
             + "只对「预约成功且未签到」的记录进确认（最终能否取消由学校系统裁决）。"
             + "参数 date、seatNo 都可选：用户指定了哪条就传，没指定就不传。";

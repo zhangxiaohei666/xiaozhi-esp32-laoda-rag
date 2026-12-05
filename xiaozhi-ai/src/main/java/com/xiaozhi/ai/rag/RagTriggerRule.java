@@ -24,10 +24,29 @@ import java.util.Locale;
  */
 public final class RagTriggerRule {
 
-    /** 命中后追加到本轮的强制指令；空串 = 不注入 */
+    /** Agentic 模式的强制指令：让模型自己去调工具；空串 = 不注入 */
     static final String HINT =
             "★ 本轮问题涉及本校的具体事实，必须先用 knowledge_search 检索知识库再回答，不许凭记忆直接答。"
             + "检索不到就如实说知识库里没有这条，不要编造具体的时间、数字、金额、地点、人名。";
+
+    /**
+     * 管道模式的强制指令（2026-12-05 新增）：资料由代码提前查好并注入，模型不必再自己发起常规检索。
+     *
+     * <p><b>为什么必须有这一版</b>：{@link #HINT} 里点名了 {@code knowledge_search}，
+     * 而管道化后该工具已停止注册（{@code xiaozhi.rag.t1-tool.enabled=false}）。
+     * 若继续下发旧指令，模型会去调一个不存在的工具 —— 要么产生"工具不存在"的失败回执，
+     * 要么陷入"想查查不到"的空转，还会与上面注入的资料互相矛盾。
+     *
+     * <p><b>为什么不能说"不要调用检索工具"</b>：这条指令是<b>权重最高</b>的一条（紧邻决策点）。
+     * 若明令禁止调工具，就会把 {@code knowledge_search_deep} 也一并封死 ——
+     * 而"资料没答到、换个说法可能查到"正是 deep 唯一有价值的场景，等于把目标场景堵死。
+     * 所以这里只否定"重新发起常规检索"，不禁 deep。
+     */
+    static final String HINT_PIPELINE =
+            "★ 本轮问题涉及本校的具体事实，知识库资料已自动检索并放在上面的「参考资料」里。"
+            + "先直接看资料回答，不要再说「我去查一下」。"
+            + "资料确实没答到这个问题时，可以再用 knowledge_search_deep 换一个说法深挖一次。"
+            + "资料里没有这条，就如实说知识库里没有，不要编造具体的时间、数字、金额、地点、人名。";
 
     /**
      * 本校实体词：出现即视为涉校事实。
@@ -97,8 +116,22 @@ public final class RagTriggerRule {
         return false;
     }
 
-    /** 需要时返回 {@link #HINT}，否则空串（调用方据此决定加不加 SystemMessage） */
+    /** 需要时返回 {@link #HINT}（Agentic 模式），否则空串（调用方据此决定加不加 SystemMessage） */
     public static String hintFor(String question) {
-        return needsKnowledge(question) ? HINT : "";
+        return hintFor(question, false);
+    }
+
+    /**
+     * 需要时按模式返回指令，否则空串。
+     *
+     * <p><b>为什么模式走参数而不是静态开关</b>：本类刻意保持无状态（私有构造器 + 全静态方法），
+     * 静态可变状态会带来多用户并发互相污染、单测之间要手工 reset、启动时序依赖等问题。
+     * 调用方（{@code Conversation.messages}）从 {@code ConversationContext.ragPipelineMode}
+     * 拿到每轮的模式再传进来，天然按请求隔离。
+     *
+     * @param pipelineMode true = 管道模式（资料已由代码查好，禁止再调检索工具）
+     */
+    public static String hintFor(String question, boolean pipelineMode) {
+        return needsKnowledge(question) ? (pipelineMode ? HINT_PIPELINE : HINT) : "";
     }
 }

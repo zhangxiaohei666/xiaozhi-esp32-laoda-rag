@@ -50,8 +50,21 @@ import java.util.Map;
 @Slf4j
 @Component
 @ConditionalOnProperty(name = "xiaozhi.rag.enabled", havingValue = "true", matchIfMissing = true)
+@ConditionalOnProperty(name = "xiaozhi.rag.t1-tool.enabled", havingValue = "true", matchIfMissing = false)
 public class KnowledgeSearchFunction implements ToolsGlobalRegistry.GlobalFunction {
 
+    /**
+     * 常规检索工具名。
+     *
+     * <p><b>2026-12-05 起默认不注册</b>（{@code xiaozhi.rag.t1-tool.enabled=false}）：
+     * 管道化之后每轮由代码直接调 {@code RetrievalService.buildInjection}，
+     * 而本工具走的 {@code searchRaw} 与管道的 {@code search} 内核是同一个 {@code doSearch}，
+     * 留两份等于同一件事做两遍。
+     *
+     * <p>类<b>不删除</b>：单测仍直接 new 它；回滚时打开开关即可恢复 Agentic 行为。
+     * {@code KnowledgeSearchDeepFunction} 已改用字面量 {@code "knowledge_search"}，
+     * 所以将来真要删这个类也不会连累编译。
+     */
     public static final String TOOL_NAME = "knowledge_search";
 
     /**

@@ -10,6 +10,7 @@ import org.springframework.ai.chat.model.ToolContext;
 import org.springframework.ai.document.Document;
 
 import java.util.HashMap;
+import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
 
@@ -81,27 +82,30 @@ class KnowledgeSearchDeepFunctionTest {
     // ── 用例 ───────────────────────────────────────────────────────────────
 
     @Test
-    @DisplayName("条件②：没调过 T1 就调 T2 → 拒绝，且一次检索都不发")
-    void rejectsWhenNormalNeverCalled() {
+    @DisplayName("2026-12-05：没调过 T1 也放行 —— 条件②已删（T1 下线，管道已保证查过）")
+    void passesWhenNormalNeverCalled() {
         RetrievalService retrieval = mock(RetrievalService.class);
+        when(retrieval.searchDeep(anyString(), any())).thenReturn(List.of(doc(0.45, "某规则", "内容")));
         KnowledgeSearchDeepFunction fn = new KnowledgeSearchDeepFunction(retrieval, mock(ToolCallGuard.class));
 
         String result = fn.execute("图书馆办证", 1, turn(ask()));
 
-        assertThat(result).contains("请先调用 knowledge_search");
-        verifyNoInteractions(retrieval);
+        assertThat(result).contains("知识库命中 1 条");
+        verify(retrieval).searchDeep("图书馆办证", 1);
     }
 
     @Test
-    @DisplayName("条件③：T1 已命中（0.81 ≥ 0.60）→ 拒绝，不做深度检索")
-    void rejectsWhenNormalAlreadyHit() {
+    @DisplayName("2026-12-05：T1 高分（0.81）也放行 —— 条件③已删（0.60 实测失准，判断权交模型）")
+    void passesWhenNormalAlreadyHit() {
         RetrievalService retrieval = mock(RetrievalService.class);
+        when(retrieval.searchDeep(anyString(), any())).thenReturn(List.of(doc(0.62, "某规则", "内容")));
         KnowledgeSearchDeepFunction fn = new KnowledgeSearchDeepFunction(retrieval, mock(ToolCallGuard.class));
 
         String result = fn.execute("图书馆办证", 1, turn(ask(), t1Hits(0.81)));
 
-        assertThat(result).contains("无需深度检索").contains("0.81");
-        verifyNoInteractions(retrieval);
+        // 不再返回"无需深度检索"，而是真的去深挖（"分数高"≠"能回答"）
+        assertThat(result).contains("知识库命中 1 条");
+        verify(retrieval).searchDeep("图书馆办证", 1);
     }
 
     @Test
@@ -143,9 +147,10 @@ class KnowledgeSearchDeepFunctionTest {
     }
 
     @Test
-    @DisplayName("护栏的拒绝文案不算“执行过”：T1 被护栏拦下时仍判“没调过 T1”")
+    @DisplayName("护栏的拒绝文案不算“执行过”：T1 被护栏拦下时不计数（但条件②已删，仍放行）")
     void guardRejectionDoesNotCountAsExecution() {
         RetrievalService retrieval = mock(RetrievalService.class);
+        when(retrieval.searchDeep(anyString(), any())).thenReturn(List.of(doc(0.45, "某规则", "内容")));
         KnowledgeSearchDeepFunction fn = new KnowledgeSearchDeepFunction(retrieval, mock(ToolCallGuard.class));
 
         ToolResponseMessage guardReject = resp(T1,
@@ -153,8 +158,9 @@ class KnowledgeSearchDeepFunctionTest {
 
         String result = fn.execute("图书馆办证", 1, turn(ask(), guardReject));
 
-        assertThat(result).contains("请先调用 knowledge_search");
-        verifyNoInteractions(retrieval);
+        // 护栏拒绝文案不计入执行 → 语义门不拦（条件①靠的是真执行过）
+        assertThat(result).contains("知识库命中 1 条");
+        verify(retrieval).searchDeep("图书馆办证", 1);
     }
 
     @Test
@@ -185,15 +191,16 @@ class KnowledgeSearchDeepFunctionTest {
     }
 
     @Test
-    @DisplayName("空 toolContext：按“没调过 T1”拒绝，不 NPE")
+    @DisplayName("空 toolContext：不 NPE，且条件门不拦截（条件②已删）")
     void emptyToolContextIsSafe() {
         RetrievalService retrieval = mock(RetrievalService.class);
+        when(retrieval.searchDeep(anyString(), any())).thenReturn(List.of(doc(0.45, "某规则", "内容")));
         KnowledgeSearchDeepFunction fn = new KnowledgeSearchDeepFunction(retrieval, mock(ToolCallGuard.class));
 
         String result = fn.execute("图书馆办证", 1, new ToolContext(Map.of()));
 
-        assertThat(result).contains("请先调用 knowledge_search");
-        verifyNoInteractions(retrieval);
+        assertThat(result).contains("知识库命中 1 条");
+        verify(retrieval).searchDeep("图书馆办证", 1);
     }
 
     @Test
@@ -232,18 +239,57 @@ class KnowledgeSearchDeepFunctionTest {
     }
 
     @Test
-    @DisplayName("条件门拒绝时退还护栏配额（否则模型改正后重试会被护栏拦死）")
+    @DisplayName("条件①拒绝时退还护栏配额（只对'可改正'的拒绝有意义）")
     void gateRejectionRefundsGuardQuota() {
         RetrievalService retrieval = mock(RetrievalService.class);
         ToolCallGuard guard = mock(ToolCallGuard.class);
         KnowledgeSearchDeepFunction fn = new KnowledgeSearchDeepFunction(retrieval, guard);
-        ToolContext ctx = turn(ask());
+        // 条件①：本轮已执行过 deep → 拒绝
+        ToolContext ctx = turn(ask(), t1Empty(), t2Executed());
 
         String result = fn.execute("图书馆办证", 1, ctx);
 
-        assertThat(result).contains("请先调用 knowledge_search");
+        assertThat(result).contains("本轮已执行过深度检索");
         verify(guard).refund(ctx.getContext(), "knowledge_search_deep");
         verifyNoInteractions(retrieval);
+    }
+
+    @Test
+    @DisplayName("不变量：execute 每个分支的返回值都必须被识别为「已执行」（否则限制被绕过）")
+    void allReturnValuesAreRecognizedAsExecuted() {
+        // 2026-12-05 修过两处失配（「知识库检索」vs「知识库深度检索」、漏了「查询词为空」）。
+        // 用字符串前缀判断"是否执行过"本身是脆弱的：文案一改就失配，
+        // 后果是 deep 不计数 → 条件①失效 → 模型可无限重试。这条测试钉住这个不变量。
+        RetrievalService hitsRetrieval = mock(RetrievalService.class);
+        when(hitsRetrieval.searchDeep(anyString(), any())).thenReturn(List.of(doc(0.42, "某规则", "内容")));
+        RetrievalService emptyRetrieval = mock(RetrievalService.class);
+        when(emptyRetrieval.searchDeep(anyString(), any())).thenReturn(List.of());
+        RetrievalService brokenRetrieval = mock(RetrievalService.class);
+        when(brokenRetrieval.searchDeep(anyString(), any())).thenThrow(new RuntimeException("Qdrant 挂了"));
+
+        Map<String, String> branches = new LinkedHashMap<>();
+        branches.put("有命中", new KnowledgeSearchDeepFunction(hitsRetrieval, mock(ToolCallGuard.class))
+                .execute("图书馆办证", 1, turn(ask(), t1Empty())));
+        branches.put("空结果", new KnowledgeSearchDeepFunction(emptyRetrieval, mock(ToolCallGuard.class))
+                .execute("图书馆办证", 1, turn(ask(), t1Empty())));
+        branches.put("检索异常", new KnowledgeSearchDeepFunction(brokenRetrieval, mock(ToolCallGuard.class))
+                .execute("图书馆办证", 1, turn(ask(), t1Empty())));
+        branches.put("空查询词", new KnowledgeSearchDeepFunction(hitsRetrieval, mock(ToolCallGuard.class))
+                .execute("", 1, turn(ask(), t1Empty())));
+
+        for (Map.Entry<String, String> e : branches.entrySet()) {
+            boolean executed = false;
+            for (String prefix : KnowledgeSearchDeepFunction.EXECUTED_PREFIXES) {
+                if (e.getValue().startsWith(prefix)) {
+                    executed = true;
+                    break;
+                }
+            }
+            assertThat(executed)
+                    .as("分支「%s」的返回值必须以 EXECUTED_PREFIXES 之一开头，否则不会计入本轮已执行：%s",
+                            e.getKey(), e.getValue())
+                    .isTrue();
+        }
     }
 
     @Test
@@ -260,7 +306,12 @@ class KnowledgeSearchDeepFunctionTest {
         assertThat(fn.getToolDescription()).contains("深度检索");
         assertThat(callback).isNotNull();
         assertThat(callback.getToolDefinition().name()).isEqualTo("knowledge_search_deep");
-        assertThat(callback.getToolDefinition().description()).contains("knowledge_search");
+        // 2026-12-05：描述改指向「参考资料」第一行的两种形态，不再提 knowledge_search 工具
+        // （那个工具已停止注册，模型看不到它）。这里钉住新的触发口径。
+        assertThat(callback.getToolDefinition().description())
+                .contains("参考资料")
+                .contains("知识库命中")
+                .contains("知识库自动检索：未找到");
         verify(session).getUserId();
     }
 }

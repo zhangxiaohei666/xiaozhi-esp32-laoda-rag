@@ -6,10 +6,15 @@ import com.xiaozhi.ai.llm.memory.Conversation;
 import com.xiaozhi.ai.llm.memory.ConversationContext;
 import com.xiaozhi.ai.llm.memory.ConversationFactory;
 import com.xiaozhi.ai.llm.memory.MessageTimeMetadata;
+import com.xiaozhi.ai.rag.KnowledgeHitRenderer;
+import com.xiaozhi.ai.rag.RagQueryRewrite;
+import com.xiaozhi.ai.rag.RagTriggerRule;
+import com.xiaozhi.ai.rag.RetrievalService;
 import com.xiaozhi.ai.tool.ToolRegistrationService;
 import com.xiaozhi.ai.tool.ToolsGlobalRegistry;
 import com.xiaozhi.ai.tool.ToolsSessionHolder;
 import com.xiaozhi.ai.tool.session.ToolSession;
+import com.xiaozhi.common.config.RagProperties;
 import com.xiaozhi.common.model.ChatToken;
 import com.xiaozhi.common.model.bo.RoleBO;
 import com.xiaozhi.utils.DateUtils;
@@ -72,6 +77,19 @@ public class TextChatService {
     private ToolsGlobalRegistry toolsGlobalRegistry;
 
     /**
+     * 检索服务（2026-12-05 管道化新增）。
+     *
+     * <p>此前本类只在注释里提到它，字段其实不存在 —— Agentic 阶段由模型调工具去检索，
+     * 服务端不需要直接持有。改管道后由本类每轮主动调用，因此必须注入。
+     */
+    @Resource
+    private RetrievalService retrievalService;
+
+    /** RAG 配置：读 force-retrieval 开关与超时预算 */
+    @Resource
+    private RagProperties ragProperties;
+
+    /**
      * 建立按 sessionId 加载历史与摘要的对话（新会话为空，续接会拉到历史）。
      *
      * @param ownerId   聊天参与者标识
@@ -110,22 +128,24 @@ public class TextChatService {
         // 文本聊天无位置
         // ⚠️ 必须包一层 new ArrayList<>：conversation.messages() 返回的是投影后的只读视图，
         //    直接 add 会抛 UnsupportedOperationException。
-        List<Message> messages = new ArrayList<>(conversation.messages(ConversationContext.EMPTY));
+        // 2026-12-05：把管道模式带进上下文，让 Conversation 下发对应版本的强制检索指令
+        // （管道模式不能再命令模型"去调 knowledge_search"，那个工具已停止注册）。
+        boolean ragPipelineOn = ragProperties != null && ragProperties.getForceRetrieval().isEnabled();
+        List<Message> messages = new ArrayList<>(
+                conversation.messages(new ConversationContext(null, ragPipelineOn)));
 
-        // ── RAG：已由固定注入改为工具自主调用（2026-11-23 S2）────────────────────
-        // 这里原来每轮无条件调用 retrievalService.buildInjection(...) 并把命中资料
-        // 插成 system 消息。该路径已删除，改由主 LLM 自主决定是否调用 knowledge_search：
-        //
-        // 为什么必须删掉而不是"两者都开"：
-        //   V1 提前把资料塞进 prompt 后，模型没有理由再调工具 —— 实测 30 分钟内
-        //   V1 检索 49 次、knowledge_search 调用 0 次，正是这个抑制效应。
-        //   留着 V1 等于 Agentic 永远不生效，"减少不必要检索"也无从谈起。
-        //
-        // 身份与权限没有变化：工具内部同样按会话归属人过滤（user_id==我 OR scope==shared），
-        // 拿不到 userId 时 fail-closed 只查共享资料 —— 与 V1 的 buildInjection 同一口径。
-        //
-        // buildInjection 方法本身保留：/api/knowledge/search 调试通道与单测仍在用，
-        // 只是主对话链路不再调用它。
+        // ── RAG 管道注入（2026-12-05 恢复，与 2026-11-23 那版不同）─────────────
+        // 历史：2026-11-23 曾把"每轮无条件注入"删掉，改由模型自主调 knowledge_search。
+        // 删除理由是"注入后模型没理由再调工具，Agentic 形同失效"。
+        // 现在把这条路径以**管道化**形式恢复，因为 Agentic 暴露了更严重的问题：
+        //   ① 触发率只有 53.9%，该查不查；② 模型判断不了自己知识是否过期；
+        //   ③ 查到了也可能编造（实测问"图书馆周日开门吗"，库里通篇无"周日"却两次答出相反结论）。
+        // 与旧版的三个关键差异：
+        //   · 有独立的超时预算，超时按"未找到"降级，不阻塞首字；
+        //   · 没命中时**也要注入**"未找到"信号（旧版返回空串，模型什么都不知道）；
+        //   · 配套把 knowledge_search 工具下线，避免"管道查一次 + 工具再查一次"。
+        // 开关默认关：force-retrieval.enabled=false 时本段逐字节等价于改动前的行为。
+        injectRetrievalContext(conversation, messages, userText);
 
 
         // ── 工具注册（Function Calling）────────────────────────────────────────
@@ -213,6 +233,73 @@ public class TextChatService {
                     }
                 });
     }
+
+    /**
+     * 每轮把检索结果注入成一条 system 消息（管道化，2026-12-05）。
+     *
+     * <p><b>位置</b>：插在<b>最后一条 UserMessage 之后</b>。此时 {@code messages} 的尾部形如
+     * {@code [..., User(当前), System(triggerHint)]}，插入后变成
+     * {@code [..., User, System(注入资料), System(triggerHint)]} —— 资料在前、指令在后，
+     * 模型先读到资料再看到要求，顺序自然；{@code triggerHint} 仍保持"紧邻决策点"的位置。
+     *
+     * <p><b>为什么不用 {@code conversation.insertAfterTurn}</b>：那个方法往
+     * {@code Conversation} 的原始消息列表里加，会污染会话历史并落库。
+     * 注入内容属于"本轮的临时上下文"，只应存在于送模型的局部副本里。
+     *
+     * <p><b>失败一律降级</b>：注入是锦上添花，任何异常都不许打断对话（红线）。
+     */
+    private void injectRetrievalContext(Conversation conversation, List<Message> messages, String userText) {
+        // 关掉开关时整段跳过 —— 保证与改动前的行为逐字节一致
+        if (ragProperties == null || !ragProperties.getForceRetrieval().isEnabled()) {
+            return;
+        }
+        if (retrievalService == null) {
+            // 单测环境（@InjectMocks 不会注入 @Resource）走这条，按"未开管道"处理
+            return;
+        }
+        if (userText == null || userText.isBlank() || RagQueryRewrite.isSmallTalk(userText)) {
+            return;   // 寒暄不注入（buildInjection 内部还会再拦一次，这里是省一次调用）
+        }
+        // ★ 2026-12-05 修：门控必须用 needsKnowledge，不能用 isSmallTalk。
+        // isSmallTalk 是"寒暄白名单"（精确匹配整句），"今天天气怎么样""1加1等于几""讲个笑话吧"
+        // 都不在白名单里，会被当成业务问题去检索，然后拿到 NOT_FOUND_TEMPLATE
+        // （里面有"必须明确告诉用户知识库里没有这条"）→ 模型会把无关话题答成"知识库没有"。
+        // needsKnowledge 才是"这是不是涉校事实"的判据，它含实体词匹配 + 用户明确说别查的反向规则。
+        if (!RagTriggerRule.needsKnowledge(userText)) {
+            log.debug("RAG 管道跳过：'{}' 不涉及知识库主题", KnowledgeHitRenderer.brief(userText));
+            return;
+        }
+        try {
+            Integer userId = conversation.getUserId();
+            if (userId == null) {
+                // 拿不到身份时 buildInjection 内部会 fail-closed 只查共享库，
+                // 但这里显式告警：否则用户会看到"刚传的私有资料搜不到"却查不出原因
+                log.warn("RAG 管道注入跳过：会话缺少 userId（ownerId={}），本轮不注入", conversation.getOwnerId());
+                return;
+            }
+            // 上一轮问句用裸文本快照（messages() 返回的是拼了 [时间戳] 的装配副本，比对不上）
+            String prevQuestion = RagQueryRewrite.previousUserQuestion(conversation.rawMessages(), userText);
+            int timeoutMs = ragProperties.getForceRetrieval().getTimeoutMs();
+            String ctx = retrievalService.buildInjectionWithTimeout(userText, userId, prevQuestion, timeoutMs);
+            if (ctx == null || ctx.isEmpty()) {
+                return;   // 只可能是寒暄（已在上面拦过）或空问句
+            }
+            int insertAt = messages.size();
+            for (int i = messages.size() - 1; i >= 0; i--) {
+                if (messages.get(i) instanceof UserMessage) {
+                    insertAt = i + 1;
+                    break;
+                }
+            }
+            messages.add(insertAt, new SystemMessage(ctx));
+            log.debug("RAG 管道注入: {} 字, 插入位置={}, userId={}, prevQ={}",
+                    ctx.length(), insertAt, userId, prevQuestion == null ? "null" : KnowledgeHitRenderer.brief(prevQuestion));
+        } catch (Exception e) {
+            log.warn("RAG 管道注入失败，本轮按无资料处理: {}", e.getMessage());
+        }
+    }
+
+    /** 日志用的短问句：复用 {@link KnowledgeHitRenderer#brief}，避免各写一份截断逻辑 */
 
     /**
      * 将 ChatResponse 流转换为 ChatToken 流，包含思考内容和正式回复。

@@ -227,6 +227,21 @@ xiaozhi:
       # 是否必过重排：独立于 rerank.enabled —— 全局重排关着时 deep 仍要精排。
       rerank-enabled: ${RAG_DEEP_RERANK_ENABLED:true}
 
+    # 管道化检索（2026-12-05）：每轮由代码强制检索一次并注入 system message，
+    # 模型不再决定"要不要查"，只决定"够不够、要不要深挖"。
+    # 默认 false —— 与上线前行为逐字节一致；验证通过再打开。
+    force-retrieval:
+      enabled: ${RAG_FORCE_RETRIEVAL_ENABLED:false}
+      # 管道注入的超时预算。注入同步阻塞、挡在首字前；内部 Qdrant 5s + rerank 2s
+      # 最坏叠加 7s，这里给更紧的预算，超时按"未找到"降级而不阻塞对话。
+      timeout-ms: ${RAG_FORCE_RETRIEVAL_TIMEOUT_MS:1200}
+
+    # 常规检索工具 knowledge_search 的注册开关。
+    # 管道化后它与管道路径调同一个 doSearch，保留等于同一件事做两遍，
+    # 所以默认不注册。回滚时改成 true 即可恢复 Agentic 行为。
+    t1-tool:
+      enabled: ${RAG_T1_TOOL_ENABLED:false}
+
     knowledge:
       # 知识库原文落盘目录。
       #   留空 → 自动取 ${xiaozhi.runtime.data-dir}/knowledge（推荐，一处配置管全部文件）

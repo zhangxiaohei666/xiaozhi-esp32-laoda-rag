@@ -21,6 +21,9 @@ import java.util.HexFormat;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
+import java.util.concurrent.CompletableFuture;
+import java.util.concurrent.TimeUnit;
+import java.util.concurrent.TimeoutException;
 
 /**
  * RAG 检索服务：把用户问题变成"参考资料"文本，供注入 system prompt。
@@ -740,10 +743,17 @@ public class RetrievalService {
         }
         KnowledgeHitRenderer.trimAdjacentOverlaps(documents, bodies, documents.size());
 
+        // 首行的最高分：只统计**实际渲染进正文**的条目。
+        // 不能遍历全部 documents —— 预算可能跳过若干条，用没渲染的条目算分会得到
+        // "首行说 0.81，正文里却根本找不到这条资料"的矛盾（renderHits 的注释也警告过这点）。
         StringBuilder sb = new StringBuilder();
         int index = 1;
         int skippedByBudget = 0;
         int truncatedByBudget = 0;
+        // 首行先留空位，循环结束后回填真实条数
+        final int headAt = 0;
+        int rendered = 0;
+        Double topScore = null;
         for (int di = 0; di < documents.size(); di++) {
             Document document = documents.get(di);
             String title = metaOf(document, "title", "未命名资料");
@@ -800,8 +810,22 @@ public class RetrievalService {
                 sb.append('…');
             }
             sb.append('\n');
+            rendered++;
+            // 只对真正渲染出来的条目取最高分（与正文内容严格对应）
+            Double score = document.getScore();
+            if (score != null && (topScore == null || score > topScore)) {
+                topScore = score;
+            }
             // 注意：这里**不再**拼「（来源：url）」—— 正文里已有「原文链接：」，重复拼会念两遍
             sb.append('\n');
+        }
+        // 回填首行：格式与 KnowledgeHitRenderer.renderHits 逐字一致（模型判据 + deep 的 MAX_SCORE 正则都依赖它）。
+        // 用 rendered 而非 documents.size()：预算跳过的条目不进正文，报大数会让模型对不上。
+        if (rendered > 0) {
+            String head = "知识库命中 " + rendered + " 条"
+                    + (topScore == null ? "" : "（最高相似度 " + String.format("%.2f", topScore) + "）")
+                    + "：\n";
+            sb.insert(headAt, head);
         }
         String context = sb.toString().trim();
         log.debug("RAG 参考资料：命中 {} 条，采用 {} 条，{} 字符{}{}",
@@ -841,6 +865,31 @@ public class RetrievalService {
     /** 模板文件缺失时的兜底，保证功能不中断 */
     private static final String INJECTION_FALLBACK =
             "【参考资料】\n{{context}}\n回答规则：优先使用资料回答；不够就说没查到，不要编；引用时带上资料标题。";
+
+    /**
+     * 检索没命中时注入的"未找到"信号（2026-12-05 管道化新增）。
+     *
+     * <p><b>为什么不能返回空串</b>：管道化后模型不再自己发起检索，它唯一的输入就是这段注入。
+     * 注入为空时模型既不知道系统查过、也看不到任何"没有"的锚，只剩凭记忆编造一条路 ——
+     * 实测这正是最主要的幻觉来源。而"知识库里真没有"又是唯一值得深挖 deep 的场景，
+     * 不给信号等于把这个入口也堵死了。
+     *
+     * <p><b>为什么保留「【参考资料开始】」包裹</b>：deep 的 {@code readTurnState} 靠它识别
+     * "本轮常规检索已经跑过"，格式与有命中的注入保持一致，模型和正则都不必分两套。
+     * 这里故意<b>不</b>带"最高相似度"字样，{@code MAX_SCORE} 因此取不到分数、
+     * 保持 {@code normalMaxScore == null}，正是"没有分"的正确语义。
+     */
+    public static final String NOT_FOUND_TEMPLATE = """
+            【参考资料开始】
+
+            知识库自动检索：未找到与本次问题相关的资料。
+
+            【参考资料结束】
+
+            以上是检索结果。知识库里没有找到这项内容的记载。
+            回答时必须明确告诉用户"知识库里没有这条"，可以给方向性建议（建议咨询哪个部门、查哪个官网），
+            但不许凭记忆编造具体的时间、数字、金额、地点、人名，也不要再说"我去查一下"。
+            """;
 
     /** 从 classpath 读提示词；读不到返回空串（由调用方走兜底） */
     private static String readPrompt(String path) {
@@ -886,7 +935,8 @@ public class RetrievalService {
      * </ol>
      *
      * @param prevQuestion 上一条用户问句（裸文本，来自 {@code conversation.rawMessages()}）；没有传 null
-     * @return 无命中时返回空串（调用方据此跳过注入）
+     * @return 寒暄返回空串（调用方据此跳过注入）；<b>非寒暄但没有命中时返回"未找到"模板</b>，
+     *         不再返回空串 —— 见下方 {@link #NOT_FOUND_TEMPLATE} 的说明
      */
     public String buildInjection(String question, Integer userId, String prevQuestion) {
         if (question == null || question.isBlank()) {
@@ -899,7 +949,12 @@ public class RetrievalService {
         String retrievalQuery = RagQueryRewrite.retrievalQuery(question, prevQuestion);
         String context = buildContext(retrievalQuery, userId);
         if (context.isEmpty()) {
-            return "";
+            // 2026-12-05：管道化后必须给模型一个"查过了但没找到"的明确信号。
+            // 原来这里返回空串，调用方就不注入任何东西 —— 模型不知道系统查过，
+            // 只能凭记忆编造（实测最主要的幻觉来源，占总量的 65%）。而"知识库里真没有"
+            // 恰恰是最需要模型如实说"没有"、以及唯一值得深挖的场景。
+            log.info("RAG 管道检索：'{}' 未命中，注入未找到信号", briefQ(retrievalQuery));
+            return NOT_FOUND_TEMPLATE;
         }
         String template = INJECTION_TEMPLATE.isEmpty() ? INJECTION_FALLBACK : INJECTION_TEMPLATE;
         // 只替换一次占位符，避免资料里恰好含 {{context}} 被二次替换
@@ -908,6 +963,50 @@ public class RetrievalService {
             return template + "\n\n" + context;
         }
         return template.substring(0, at) + context + template.substring(at + "{{context}}".length());
+    }
+
+    /**
+     * 带超时的管道注入（2026-12-05 管道化新增）。
+     *
+     * <p><b>为什么需要独立超时</b>：{@code buildInjection} 是同步阻塞调用，挡在"首字"之前。
+     * 它内部串了两处各自独立的超时 —— Qdrant gRPC 5s（{@code QdrantRagService}）与
+     * rerank 2s（{@code xiaozhi.rag.rerank.timeout-ms}），最坏叠加 7 秒。用户那边表现为
+     * "发完消息十几秒没反应"，比答错更伤。
+     *
+     * <p><b>超时/异常时返回空串，不注入"未找到"</b>：瞬时故障（Qdrant 抖动、DNS 超时）
+     * 不等于"知识库里确实没有这条"。若把故障说成"未找到"，用户会得到"知识库没有这个规定"
+     * 的错误结论 —— 这比让模型在没有资料时自由发挥更危险，因为它是**看起来可信的错误**。
+     * 返回空串后调用方跳过注入，模型会走"我没查到"的保守路径。
+     *
+     * @param timeoutMs 管道预算，建议 1200
+     * @return 有命中 → 完整注入文本；寒暄/不涉校话题/超时/异常 → 空串
+     */
+    public String buildInjectionWithTimeout(String question, Integer userId,
+                                            String prevQuestion, long timeoutMs) {
+        try {
+            // 自己实现超时，不复用 RagRerankService.withTimeout。
+            // 原因：那个方法是包级可见、且触发它的类加载会连带初始化整个 rerank 组件
+            // （实测在 rerank.enabled=false 的实例上跨类引用抛 ExceptionInInitializerError）。
+            // 这里只需要"限时等一个同步调用"，用 CompletableFuture 就够，零额外耦合。
+            CompletableFuture<String> future = CompletableFuture.supplyAsync(
+                    () -> buildInjection(question, userId, prevQuestion));
+            String injection;
+            try {
+                injection = future.get(timeoutMs, TimeUnit.MILLISECONDS);
+            } catch (TimeoutException e) {
+                future.cancel(true);
+                log.warn("RAG 管道注入超时（预算 {} ms），本轮跳过注入", timeoutMs);
+                return "";
+            }
+            return injection == null ? "" : injection;
+        } catch (InterruptedException e) {
+            Thread.currentThread().interrupt();
+            return "";
+        } catch (Exception e) {
+            log.warn("RAG 管道注入失败（预算 {} ms）: {}", timeoutMs, e.getClass().getSimpleName());
+            log.debug("RAG 管道注入失败详情", e);
+            return "";
+        }
     }
 
     /**

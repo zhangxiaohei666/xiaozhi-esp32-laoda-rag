@@ -241,14 +241,20 @@ public class Conversation extends ConversationIdentifier {
         // 位置必须在最后一条 UserMessage 之后 —— 紧邻决策点的指令，模型遵循度最高；
         // 放进 roleSystemMessage 会破坏「系统提示会话内不变」的约束（见该方法注释）。
         // 判断在代码里做（RagTriggerRule），不交给模型自裁：实测把判断权交给模型时只有 29.6% 会查。
-        String triggerHint = triggerHintOfLastUserMessage();
+        //
+        // 2026-12-05 管道化：指令文案按模式区分。管道模式下资料已由代码查好并注入，
+        // 再命令模型"必须先调 knowledge_search"会指向一个已停止注册的工具，
+        // 且与上方注入的资料互相矛盾（详见 RagTriggerRule.HINT_PIPELINE 的注释）。
+        boolean pipeline = context != null && context.ragPipelineMode();
+        String triggerHint = triggerHintOfLastUserMessage(pipeline);
         if (!triggerHint.isEmpty()) {
             result.add(new SystemMessage(triggerHint));
         }
         List<Message> assembled = new ArrayList<>(result.stream().map(UserMessageAssembler::assemble).toList());
-        if (!triggerHint.isEmpty()) {
+        if (!triggerHint.isEmpty() && !pipeline) {
             // 双保险：实测只靠末尾 SystemMessage 时，qwen-flash 会"口头答应查"却不发 tool_call
             // （27 条约 8 条如此）。再在用户消息前加一个短命令 —— user 角色的指令权重高于末尾 system。
+            // 管道模式不加：资料已经在手上了，前缀写「先查知识库再答」与事实冲突。
             markLastUserMessage(assembled);
         }
         return assembled;
@@ -273,11 +279,15 @@ public class Conversation extends ConversationIdentifier {
         }
     }
 
-    /** 最后一条用户消息的强制检索指令；不涉本校事实、或用户明确说别查时为空串 */
-    private String triggerHintOfLastUserMessage() {
+    /**
+     * 最后一条用户消息的强制检索指令；不涉本校事实、或用户明确说别查时为空串。
+     *
+     * @param pipelineMode 管道模式下发"资料已在上方"版，否则下"必须先调工具"版
+     */
+    private String triggerHintOfLastUserMessage(boolean pipelineMode) {
         for (int i = messages.size() - 1; i >= 0; i--) {
             if (messages.get(i) instanceof UserMessage userMessage) {
-                return RagTriggerRule.hintFor(userMessage.getText());
+                return RagTriggerRule.hintFor(userMessage.getText(), pipelineMode);
             }
         }
         return "";

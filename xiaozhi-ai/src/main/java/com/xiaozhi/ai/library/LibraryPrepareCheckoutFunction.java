@@ -37,6 +37,9 @@ public class LibraryPrepareCheckoutFunction implements ToolsGlobalRegistry.Globa
     private static final String TOOL_DESCRIPTION =
             "图书馆座位【签退】的【准备】工具：找到正在使用（或临时离开中）的座位记录并生成待确认单，"
             + "但【不真正执行】。用户今天用完了、要离开图书馆时用本工具（座位立即释放）。"
+            + "【重要：签退属于写操作，仅管理员可用】当前用户不是管理员时，本工具与后续确认都会被拒绝。"
+            + "遇到拒绝不要反复重试，直接告诉用户「AI 只能帮你查询，签退请打开学习通 APP、"
+            + "图书馆微信公众号或图书馆网站的座位预约页面操作」。"
             + "只是暂时出馆、座位还想保留时用 library_prepare_leave（临时离开），不要用本工具。"
             + "只对已签到（使用中或临时离开中）的记录有效；只是预约了还没签到、不打算去的情况是取消，用 library_prepare_cancel。"
             + "调用后把返回内容念给用户，用户明确同意后再调用 library_confirm_action 真正执行。"

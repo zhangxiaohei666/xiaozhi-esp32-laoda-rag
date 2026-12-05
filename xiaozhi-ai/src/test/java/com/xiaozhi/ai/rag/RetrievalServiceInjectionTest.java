@@ -70,13 +70,23 @@ class RetrievalServiceInjectionTest {
     }
 
     @Test
-    @DisplayName("无命中时返回空串（调用方据此跳过注入，不许塞空壳）")
-    void noHitsReturnsEmptyString() {
+    @DisplayName("2026-12-05：无命中时返回「未找到」模板，不再返回空串")
+    void noHitsReturnsNotFoundTemplate() {
         RetrievalService service = serviceWith(List.of());
 
-        assertThat(service.buildInjection("完全无关的问题", 1))
-                .as("没有资料就该返回空串，让调用方跳过，而不是拼一个空参考资料块")
-                .isEmpty();
+        String injection = service.buildInjection("完全无关的问题", 1);
+
+        // 管道化后必须给模型"查过了但没找到"的明确信号：
+        // 返回空串会让模型不知道系统查过，只能凭记忆编造（实测最主要的幻觉来源）。
+        assertThat(injection)
+                .as("无命中必须注入未找到信号，否则模型无从判断系统是否查过")
+                .isNotEmpty()
+                .contains("知识库自动检索：未找到")
+                .contains("知识库里没有找到这项内容的记载");
+        // 刻意不带分数：deep 的 MAX_SCORE 取不到，normalMaxScore 保持 null 正是"没有分"的语义
+        assertThat(injection).doesNotContain("最高相似度");
+        // 但仍带边界标记，让 readTurnState 能认出"本轮常规检索跑过"
+        assertThat(injection).contains("【参考资料开始】");
     }
 
     @Test

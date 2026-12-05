@@ -11,6 +11,7 @@ import com.xiaozhi.common.model.bo.KnowledgeChunkBO;
 import com.xiaozhi.common.model.bo.KnowledgeDetailBO;
 import com.xiaozhi.common.model.bo.KnowledgeDocBO;
 import com.xiaozhi.knowledge.service.KnowledgeAccessGuard;
+import com.xiaozhi.utils.DateUtils;
 import com.xiaozhi.knowledge.service.KnowledgeBaseService;
 import com.xiaozhi.knowledge.service.KnowledgeDocService;
 import com.xiaozhi.knowledge.service.KnowledgeOriginalFiles;
@@ -313,7 +314,7 @@ public class KnowledgeIngestAppService {
                 doc.getPublishDate() == null ? null : doc.getPublishDate().toString(),
                 docKbId, chunkMethod, doc.getDeclaredType());
 
-        long begin = System.currentTimeMillis();
+        long begin = System.nanoTime();
         DocumentIngestService.IngestResult result;
         try {
             result = documentIngestService.ingest(doc.getFileName(), content, options);
@@ -335,7 +336,7 @@ public class KnowledgeIngestAppService {
         data.put("charCount", result.charCount());
         data.put("chunkCount", result.chunkCount());
         data.put("scope", doc.getScope());
-        data.put("costMs", System.currentTimeMillis() - begin);
+        data.put("costMs", DateUtils.elapsedMillis(begin));
         data.put("status", KnowledgeDocBO.STATUS_SUCCESS);
         return data;
     }

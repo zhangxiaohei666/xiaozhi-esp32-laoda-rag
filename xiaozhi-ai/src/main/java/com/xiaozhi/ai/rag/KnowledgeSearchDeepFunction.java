@@ -5,6 +5,7 @@ import com.xiaozhi.ai.tool.ToolsGlobalRegistry;
 import com.xiaozhi.ai.tool.session.ToolSession;
 import lombok.extern.slf4j.Slf4j;
 import org.springframework.ai.chat.messages.Message;
+import org.springframework.ai.chat.messages.SystemMessage;
 import org.springframework.ai.chat.messages.ToolResponseMessage;
 import org.springframework.ai.chat.messages.UserMessage;
 import org.springframework.ai.chat.model.ToolContext;
@@ -53,25 +54,92 @@ public class KnowledgeSearchDeepFunction implements ToolsGlobalRegistry.GlobalFu
 
     public static final String TOOL_NAME = "knowledge_search_deep";
 
-    /** 常规检索"已命中"的判据线：与 T1 描述里的 0.60 是同一个数字（描述与代码同一个真相） */
+    /**
+     * 常规检索工具名。
+     *
+     * <p>故意写成字面量而不引用 {@link KnowledgeSearchFunction#TOOL_NAME}：那个工具已随管道化下线，
+     * 将来若删除整个类，本类不应因此编译不过。回滚时它重新注册，这里仍能统计。
+     */
+    private static final String NORMAL_TOOL_NAME = "knowledge_search";
+
+    /**
+     * 常规检索"已命中"的旧判据线。
+     *
+     * @deprecated 2026-12-05 删掉条件③后不再参与任何判定。保留常量仅为单测兼容与将来参考：
+     * 若哪天要恢复"高分不深挖"的拦截，应重新标定阈值（实测 0.60 正答最低 0.591 / 垃圾最高 0.635，
+     * 区间重叠，不能直接用）。
+     */
+    @Deprecated(since = "2026-12-05")
     static final double HIGH_SCORE = 0.60;
 
-    /** 从 T1 返回的首行里取最高相似度：{@code 知识库命中 5 条（最高相似度 0.81）：} */
-    private static final Pattern MAX_SCORE = Pattern.compile("最高相似度\\s*([0-9]+\\.[0-9]+)");
+    /**
+     * 从返回内容的首行里取最高相似度。
+     *
+     * <p><b>2026-12-05 加 {@code (?m)^} 行首锚定</b>：原来的宽松写法
+     * {@code 最高相似度\s*([0-9]+\.[0-9]+)} 在"首行没有分数"的场合会误命中正文 ——
+     * {@code renderHits}/{@code buildContext} 在 {@code topScore == null} 时只输出
+     * 「知识库命中 N 条」并<b>不</b>带分数，此时若用户上传的资料正文里恰好写着
+     * "最高相似度 0.99"，{@code find()} 会把这句话当成真实分数。
+     *
+     * <p>锚定到行首后只认形如 {@code 知识库命中 5 条（最高相似度 0.81）：} 的整行。
+     * 已验证：{@code renderHits} 的首行前面无空格，{@code USAGE_RULES} 里不含"最高相似度"字样，
+     * 所以旧路径不受影响。
+     */
+    private static final Pattern MAX_SCORE = Pattern.compile(
+            "(?m)^知识库命中\\s*\\d+\\s*条（最高相似度\\s*([0-9]+\\.[0-9]+)）");
 
-    /** T1/T2 执行成功的返回都以这三句之一开头（被护栏或条件门拒绝的文案不在此列） */
-    private static final String[] EXECUTED_PREFIXES = {"知识库命中", "知识库里没有找到", "知识库检索暂时不可用"};
+    /**
+     * T2 真正执行过的返回都以这四句之一开头（被护栏或条件门拒绝的文案不在此列）。
+     *
+     * <p><b>2026-12-05 修两处失配</b>：
+     * <ol>
+     *   <li>第三项原来写「知识库检索暂时不可用」，而实际返回（见 {@code execute} 的 catch）
+     *       是「知识库<b>深度</b>检索暂时不可用」——多两个字，{@code startsWith} 恒 false，
+     *       导致异常分支不计入 {@code deepCalls}，条件①拦不住第二次调用，模型可无限重试。</li>
+     *   <li>补上「查询词为空」：空 query 分支同样真的执行过一次，不计数会被反复空试。</li>
+     * </ol>
+     *
+     * <p>配套单测 {@code allReturnValuesAreRecognizedAsExecuted} 钉住这条不变量：
+     * execute 的每个分支返回值必须能被本数组识别（条件门拒绝除外）。
+     * 将来改文案必须同步改这里，否则限制会被绕过。
+     *
+     * <p>包级可见（不是 private）：就是为了让同包单测能直接断言这条不变量。
+     */
+    static final String[] EXECUTED_PREFIXES = {
+            "知识库命中",
+            "知识库里没有找到",
+            "知识库深度检索暂时不可用",
+            "查询词为空"
+    };
 
+    /**
+     * 工具描述（2026-12-05 重写）。
+     *
+     * <p><b>与旧版的三个差异，原因都是管道化</b>：
+     * <ol>
+     *   <li>去掉"只有 knowledge_search 已经调用过"——该工具已停止注册，模型根本看不到它，
+     *       留着这句会让模型困惑："让我先调一个不存在的工具"。</li>
+     *   <li>触发条件改成看「参考资料」第一行：要么分数 &lt; 0.60 且内容没答到，
+     *       要么第一行就是"未找到"。这两句与实际注入格式严格对应。</li>
+     *   <li>候选数从"5 条扩到 20"改成"常规 10~20 条扩到 20 条"——管道真实召回是
+     *       {@code topK(5) × maxPerDoc(2) = 10} 条起步，开 rerank 时直接 20 条。</li>
+     * </ol>
+     *
+     * <p><b>为什么说"不要再调用任何检索工具"要删掉</b>：这句话会连带封死 deep 自己。
+     * 现在改成分阶段的表述：调完 deep 就算结束，但允许在此之前用一次。</li>
+     */
     private static final String TOOL_DESCRIPTION =
-            "知识库深度检索：把相似度门槛放宽到 0.35、候选从 5 条扩到 20 条，再用重排模型挑出最相关的几条。"
-            + "用于常规检索没查到时的补充查询。"
-            + "何时调用：只有 knowledge_search 已经调用过、且它返回'没有找到'或最高相似度<0.60 时才调用。"
-            + "不要作为第一个检索工具；每个问题最多调用一次；调用后无论结果如何都不再调用任何检索工具。"
-            + "查询词：换一个更具体、更贴近资料原文的说法（同义词、全称、具体部门名），"
-            + "不要原样重复上一次的查询词。"
+            "知识库深度检索：把相似度门槛从 0.50 放宽到 0.35、候选扩到 20 条，再用重排模型挑出最相关的几条。"
+            + "用于系统自动检索没答到问题时的补充查询。"
+            + "何时调用：系统已经自动做过一次常规检索，结果就在上面的「参考资料」里。只有这两种情况才调用："
+            + "（一）「参考资料」第一行是「知识库命中 N 条（最高相似度 X.XX）」且分数低于 0.60，"
+            + "同时资料内容确实没有回答用户的问题；（二）第一行是「知识库自动检索：未找到」，"
+            + "但你判断换一个说法（同义词、全称、别称、具体部门名）可能能查到。"
+            + "其余情况不要调用；每个问题最多调用一次。"
+            + "查询词：换一个更具体、更贴近资料原文的说法，不要原样重复用户的问题。"
             + "读结果：先看片段有没有真的回答用户的问题，首行分数只作参考。能答就照它答并说明出处；"
             + "答不到就直说知识库里没有这条，可以给方向性建议，"
-            + "但不许编造具体的时间、数字、金额、地点、人名，也不要再说'我再查一下'。"
+            + "但不许编造具体的时间、数字、金额、地点、人名，也不要再说「我再查一下」。"
             + "边界：实时座位数据不归本工具，用 library_seat_overview。";
 
     private final RetrievalService retrievalService;
@@ -148,30 +216,45 @@ public class KnowledgeSearchDeepFunction implements ToolsGlobalRegistry.GlobalFu
     }
 
     /**
-     * 四条件门的判定：放行返回 {@code null}，拒绝返回固定文案。
-     * 顺序不可换：先判"已用过"，再判"前提"，最后判"已有高分命中"。
+     * 语义门的判定：放行返回 {@code null}，拒绝返回固定文案。
+     *
+     * <p><b>2026-12-05 只保留一条（删掉原条件②③）</b>：
+     * <ul>
+     *   <li><b>原条件②「必须先调 knowledge_search」已删</b>：该工具已下线（{@code xiaozhi.rag.t1-tool.enabled=false}），
+     *       模型根本看不到它，{@code normalCalls} 恒为 0，保留这条等于把 deep 永久锁死。
+     *       管道化之后常规检索由代码强制跑过，"必须先调 T1"这个前提已由架构保证，无需语义门重复。</li>
+     *   <li><b>原条件③「T1 分数 ≥0.60 就不许深挖」已删</b>：0.60 这个数字实测失准
+     *       （正答最低 0.591、垃圾最高 0.635，区间重叠，两头都错）；且"分数高"≠"能回答"
+     *       （实测「图书馆周日开门吗」T1 得 0.71 分但知识库通篇没有"周日"二字）。
+     *       判断权交给模型：它能看到首行分数与资料内容，由它决定要不要深挖。</li>
+     * </ul>
+     *
+     * <p>留下条件①作为<b>最后一道防线</b>：护栏在 {@code keyOf} 取不到键时完全不计数，
+     * 此时只有"本轮已执行过 deep"这条能拦住重复调用。
      */
     String rejectReason(TurnState state) {
         if (state.deepCalls() >= 1) {
             return "本轮已执行过深度检索，不再重复。用已有结果回答；"
                     + "结果答不到就如实说知识库里没有这条，不要编造具体事实。";
         }
-        if (state.normalCalls() == 0) {
-            return "请先调用 knowledge_search 做常规检索；只有它没找到、或最高相似度<0.60 时才用本工具。";
-        }
-        if (state.normalMaxScore() != null && state.normalMaxScore() >= HIGH_SCORE) {
-            return "常规检索已命中（最高相似度 " + String.format("%.2f", state.normalMaxScore())
-                    + "），无需深度检索。按已命中的片段回答；若片段确实答不到用户的问题，"
-                    + "就如实说知识库里没有这条，不要编造具体事实。";
-        }
         return null;
     }
 
     /**
-     * 从本轮报文读语义状态：从最后一条消息往前扫，遇到第一条 {@link UserMessage} 就停（只看本轮）。
+     * 从本轮报文读语义状态：从最后一条消息往前扫，遇到第二条 {@link UserMessage} 就停（只看本轮）。
      *
      * <p>只统计<b>真执行过</b>的返回（{@link #EXECUTED_PREFIXES}），护栏/条件门的拒绝文案不算 ——
      * 否则第二次被护栏拦下的调用会被误当成"已经检索过"。
+     *
+     * <p><b>2026-12-05 撤销 skippedCurrentUser</b>：那个写法会越过分轮边界继续往前扫 ——
+     * 语音链路把上一轮的工具链持久化进 {@code Conversation}（{@code Persona} 的 dialogueTurn 收尾），
+     * 于是上一轮 deep 的 {@code ToolResponseMessage} 会被计入本轮的 {@code deepCalls}，
+     * 第二句起 deep 永久被拒；{@code normalMaxScore} 也会被更早轮次覆盖。
+     *
+     * <p>回到"遇到第一条 {@link UserMessage} 就 break"：{@code buildPreToolHistory} 在末尾追加
+     * 的是 {@code AssistantMessage}，{@code Conversation.messages()} 又在当前 User 之后追加
+     * triggerHint，所以倒扫顺序是 {@code Assistant → triggerHint(System) → 注入(System) → User(break)}
+     * —— 两个 SystemMessage 都在"第一条 User"之内，本来就能读到，根本不需要跨轮。
      */
     static TurnState readTurnState(ToolContext toolContext) {
         int normalCalls = 0;
@@ -188,8 +271,23 @@ public class KnowledgeSearchDeepFunction implements ToolsGlobalRegistry.GlobalFu
             if (!(history.get(i) instanceof Message message)) {
                 continue;
             }
+            // 管道注入的 RAG 上下文：不是 ToolResponseMessage，必须单独认。
+            // 位置在"当前 User 之后 / triggerHint 之前"，所以要在 break 之前处理。
+            if (message instanceof SystemMessage sm) {
+                String text = sm.getText() == null ? "" : sm.getText();
+                if (text.contains("【参考资料开始】")) {
+                    // 有分数就是正常命中；"未找到"模板没有分数，取不到就保持 null
+                    Matcher matcher = MAX_SCORE.matcher(text);
+                    if (matcher.find()) {
+                        normalMaxScore = Double.parseDouble(matcher.group(1));
+                    }
+                    // 不管有没有命中，"本轮常规检索已经跑过"是事实
+                    normalCalls = Math.max(normalCalls, 1);
+                }
+                continue;
+            }
             if (message instanceof UserMessage) {
-                break;
+                break;   // 本轮起点，再往前是上一轮
             }
             if (!(message instanceof ToolResponseMessage response)) {
                 continue;
@@ -201,7 +299,9 @@ public class KnowledgeSearchDeepFunction implements ToolsGlobalRegistry.GlobalFu
                 }
                 if (TOOL_NAME.equals(item.name())) {
                     deepCalls++;
-                } else if (KnowledgeSearchFunction.TOOL_NAME.equals(item.name())) {
+                } else if (NORMAL_TOOL_NAME.equals(item.name())) {
+                    // 兼容回滚：T1 恢复注册后仍能统计。写成常量而非引用 KnowledgeSearchFunction.TOOL_NAME，
+                    // 这样将来删掉那个类不会连累本类编译。
                     normalCalls++;
                     Matcher matcher = MAX_SCORE.matcher(data);
                     if (matcher.find()) {
