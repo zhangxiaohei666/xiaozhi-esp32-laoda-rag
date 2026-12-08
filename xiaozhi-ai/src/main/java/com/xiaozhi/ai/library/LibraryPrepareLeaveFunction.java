@@ -36,9 +36,7 @@ public class LibraryPrepareLeaveFunction implements ToolsGlobalRegistry.GlobalFu
 
     private static final String TOOL_DESCRIPTION =
             "图书馆座位【临时离开】的【准备】工具：找到正在使用的座位记录并生成待确认单，但【不真正执行】。"
-            + "【重要：临时离开属于写操作，仅管理员可用】当前用户不是管理员时，本工具与后续确认都会被拒绝。"
-            + "遇到拒绝不要反复重试，直接告诉用户「AI 只能帮你查询，临时离开请打开学习通 APP、"
-            + "图书馆微信公众号或图书馆网站的座位预约页面操作」。"
+            + "【仅管理员可用】非管理员调用会被拒绝。"
             + "用户要暂时出馆（吃饭、取快递）、座位保留 60 分钟时用本工具；"
             + "用户要结束使用、离开图书馆时用 library_prepare_checkout（签退），不要用本工具。"
             + "只对已签到（使用中）的记录有效；只是预约了还没签到、不打算去的情况是取消，用 library_prepare_cancel。"

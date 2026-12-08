@@ -53,9 +53,7 @@ public class LibraryConfirmActionFunction implements ToolsGlobalRegistry.GlobalF
 
     private static final String TOOL_DESCRIPTION =
             "执行图书馆座位写操作（预约/取消/临时离开/签退）的唯一工具。"
-            + "【重要：本工具仅管理员可用】当前用户不是管理员时，调用会被拒绝。"
-            + "遇到拒绝不要反复重试，直接告诉用户「AI 只能帮你查询，"
-            + "预约/取消/签退请打开学习通 APP、图书馆微信公众号或图书馆网站的座位预约页面操作」。"
+            + "【仅管理员可用】非管理员调用会被拒绝。"
             + "只有在前一个工具（library_prepare_reserve / library_prepare_cancel / "
             + "library_prepare_leave / library_prepare_checkout）返回了待确认单、"
             + "且用户明确说「确认」「好的，执行」之后才调用本工具。"

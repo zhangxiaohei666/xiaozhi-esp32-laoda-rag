@@ -2,6 +2,7 @@ package com.xiaozhi.ai.rag;
 
 import com.fasterxml.jackson.databind.ObjectMapper;
 import com.xiaozhi.common.config.RagProperties;
+import com.xiaozhi.common.port.KbFilterProvider;
 import lombok.extern.slf4j.Slf4j;
 
 import org.springframework.ai.document.Document;
@@ -77,6 +78,45 @@ public class RetrievalService {
      * 但 maxPerDoc 被调大时取回数会跟着放大，这里设个上限兜住。
      */
     private static final int MAX_FETCH_K = 50;
+
+    /**
+     * 管道注入专用执行器：每任务一个线程，<b>并把 contextClassLoader 设成 RetrievalService 自己的</b>。
+     *
+     * <p><b>为什么不能直接用 {@code CompletableFuture.supplyAsync(Supplier)}</b>（2026-12-07 踩过的坑）：
+     * 那个重载用 {@code ForkJoinPool.commonPool()}，而 common pool 的线程由 JVM 创建，
+     * 其 contextClassLoader 是<b>系统 AppClassLoader</b>。在 Spring Boot fat jar 下，
+     * AppClassLoader 看不见 {@code BOOT-INF/lib}，于是
+     * {@code AbstractEmbeddingModel.<clinit>} 里读
+     * {@code /embedding/embedding-model-dimensions.properties} 会 {@code exists()=false}，
+     * 抛 {@code IllegalStateException: the embedding dimensions properties file must exist}。
+     *
+     * <p>后果比"这一次失败"严重得多：类初始化失败会让 JVM 把
+     * {@code OpenAiEmbeddingModel} 标记为 <b>erroneous</b>，此后本进程内所有调用都直接
+     * {@code NoClassDefFoundError}（哪怕线程正确），必须重启进程才能恢复。
+     *
+     * <p>同一个坑项目里踩过一次：见 {@code OpenAiModelProvider#newHttpClient} 的注释
+     * （HttpClient 自带线程的 contextClassLoader 也是系统类加载器）。那条刚好就是本项目历史
+     * 上 embedding 偶发 401/初始化失败的真正原因。
+     *
+     * <p>用 daemon 线程：注入是"能省则省"的旁路，不能拖住进程退出。
+     *
+     * <p><b>为什么写成静态内部类而不是 lambda</b>（2026-12-08）：Mockito 的 inline mock
+     * 需要对类做 retransform，遇到本类的 lambda（{@code invokedynamic}）会报
+     * {@code Could not modify all classes}，导致 {@code KnowledgeSearchDeepFunctionTest} 等
+     * 十几个单测全部失败。换成命名内部类后不再生成 invokedynamic，mock 恢复正常。
+     */
+    private static final java.util.concurrent.Executor RAG_INJECT_EXECUTOR = new RagInjectExecutor();
+
+    /** 管道注入专用线程工厂：每任务一线程，并带上正确的 contextClassLoader（见上）。 */
+    private static final class RagInjectExecutor implements java.util.concurrent.Executor {
+        @Override
+        public void execute(Runnable task) {
+            Thread thread = new Thread(task, "rag-inject");
+            thread.setDaemon(true);
+            thread.setContextClassLoader(RetrievalService.class.getClassLoader());
+            thread.start();
+        }
+    }
 
     /**
      * 参考资料的字数上限（A6，2026-11-30 由 1500 抬到 3000）。
@@ -821,9 +861,22 @@ public class RetrievalService {
         }
         // 回填首行：格式与 KnowledgeHitRenderer.renderHits 逐字一致（模型判据 + deep 的 MAX_SCORE 正则都依赖它）。
         // 用 rendered 而非 documents.size()：预算跳过的条目不进正文，报大数会让模型对不上。
+        //
+        // 2026-12-06 加"固定资料，非实时"；2026-12-08 加"分数良好/分数偏低"的**显式动作判据**。
+        // 为什么加：118 题 A/B 实测 deep 触发率只有 1.3%。根因不是"分数都达标"
+        // （实测 20/115 题分数落在 0.50-0.60、G4 组 11/12 题低于 0.60），
+        // 而是**模型根本没看分数**——它看到 4-5 条、约 4000 字资料就认为"够了"，
+        // 直接拿低分资料作答（G4 组编造率 92%）。把"分数低"翻译成一个动作词比只给数字有效。
+        // MAX_SCORE 正则锚的是 `^知识库命中\d+条（最高相似度…）`，只在括号里多拼一个词，前缀结构不动。
         if (rendered > 0) {
-            String head = "知识库命中 " + rendered + " 条"
-                    + (topScore == null ? "" : "（最高相似度 " + String.format("%.2f", topScore) + "）")
+            String verdict = "";
+            if (topScore != null) {
+                // 0.65 是实测分界：能答对的题 top1 普遍 >= 0.65（G1 均值 0.743 / G2 0.780 / G10 0.797），
+                // 答不了的题普遍 <= 0.60（G4 均值 0.552）。取中点偏上，宁可多触发一次 deep。
+                verdict = topScore >= 0.65 ? "，分数良好" : "，**分数偏低，建议深挖**";
+            }
+            String head = "知识库命中 " + rendered + " 条（固定资料，非实时）"
+                    + (topScore == null ? "" : "（最高相似度 " + String.format("%.2f", topScore) + verdict + "）")
                     + "：\n";
             sb.insert(headAt, head);
         }
@@ -886,9 +939,10 @@ public class RetrievalService {
 
             【参考资料结束】
 
-            以上是检索结果。知识库里没有找到这项内容的记载。
-            回答时必须明确告诉用户"知识库里没有这条"，可以给方向性建议（建议咨询哪个部门、查哪个官网），
-            但不许凭记忆编造具体的时间、数字、金额、地点、人名，也不要再说"我去查一下"。
+            以上是知识库的**固定资料**检索结果，知识库里没有找到这项内容的记载。
+            回答时必须明确说"知识库里没有这条"，可以给查询途径（哪个部门、哪个官网），
+            但不许凭记忆编造具体的时间、数字、金额、地点、人名，也不许替学校下规则结论
+            （例如"可以坐""系统不锁"这类），不要说"我去查一下"。
             """;
 
     /** 从 classpath 读提示词；读不到返回空串（由调用方走兜底） */
@@ -988,8 +1042,19 @@ public class RetrievalService {
             // 原因：那个方法是包级可见、且触发它的类加载会连带初始化整个 rerank 组件
             // （实测在 rerank.enabled=false 的实例上跨类引用抛 ExceptionInInitializerError）。
             // 这里只需要"限时等一个同步调用"，用 CompletableFuture 就够，零额外耦合。
+            //
+            // ★ 2026-12-07 修：必须显式指定执行器，且执行器线程的 contextClassLoader 要是
+            //   RetrievalService 自己的（Spring Boot 的 LaunchedClassLoader）。
+            //   不指定时 supplyAsync 用 ForkJoinPool.commonPool，那类线程的 contextClassLoader
+            //   是系统 AppClassLoader —— 在 fat jar 下看不见 BOOT-INF/lib，于是
+            //   AbstractEmbeddingModel.<clinit> 读 /embedding/embedding-model-dimensions.properties
+            //   会 exists()=false，抛 "the embedding dimensions properties file must exist"。
+            //   而且该异常会让 JVM 把 OpenAiEmbeddingModel 标记为 erroneous，此后本进程内
+            //   哪怕线程正确也一律 NoClassDefFoundError（必须重启才能恢复）。
+            //   同一个坑项目里踩过一次：见 OpenAiModelProvider#newHttpClient 的注释。
             CompletableFuture<String> future = CompletableFuture.supplyAsync(
-                    () -> buildInjection(question, userId, prevQuestion));
+                    () -> buildInjection(question, userId, prevQuestion),
+                    RAG_INJECT_EXECUTOR);
             String injection;
             try {
                 injection = future.get(timeoutMs, TimeUnit.MILLISECONDS);

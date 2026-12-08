@@ -65,9 +65,17 @@ class ComponentScanCoverageArchTest {
             "com.xiaozhi.agent",
             "com.xiaozhi.authrole",
             "com.xiaozhi.authrolepermission",
-            // 知识库管理后台（文档入库、列表、删除、统计）只属于 server 进程。
-            // dialogue 需要的是 RAG 检索本身，那在 com.xiaozhi.ai.rag 里，已被扫描。
-            "com.xiaozhi.knowledge",
+            // 知识库管理后台只属于 server 进程：KnowledgeController(@RestController)、
+            // KnowledgeIngestAppService(@Service)、KnowledgeUploadSizeFilter(@Component)
+            // 都是纯 HTTP 侧组件，dialogue 不处理这些请求。
+            //
+            // ⚠️ 2026-12-08 改：不能再写整个 "com.xiaozhi.knowledge"。
+            // covered() 是前缀匹配，写父包会连带豁免 com.xiaozhi.knowledge.service，
+            // 而那个子包现在<b>必须</b>被 dialogue 扫描 —— 里面的 KnowledgeKbFilterProvider
+            // 是 RAG 检索的库过滤实现，不扫就会退化成旧口径
+            // （user_id=我 OR scope='shared'），与 Web 链路口径不一致。
+            // service 与 convert 两个子包已由 DialogueApplication 显式扫描；
+            // dal 只放 Mapper 接口，不是 Spring bean，无需扫描。
             "com.xiaozhi.operationlog",
             "com.xiaozhi.permission",
             "com.xiaozhi.security",

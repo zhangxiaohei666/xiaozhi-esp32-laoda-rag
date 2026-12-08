@@ -260,15 +260,11 @@ public class TextChatService {
         if (userText == null || userText.isBlank() || RagQueryRewrite.isSmallTalk(userText)) {
             return;   // 寒暄不注入（buildInjection 内部还会再拦一次，这里是省一次调用）
         }
-        // ★ 2026-12-05 修：门控必须用 needsKnowledge，不能用 isSmallTalk。
-        // isSmallTalk 是"寒暄白名单"（精确匹配整句），"今天天气怎么样""1加1等于几""讲个笑话吧"
-        // 都不在白名单里，会被当成业务问题去检索，然后拿到 NOT_FOUND_TEMPLATE
-        // （里面有"必须明确告诉用户知识库里没有这条"）→ 模型会把无关话题答成"知识库没有"。
-        // needsKnowledge 才是"这是不是涉校事实"的判据，它含实体词匹配 + 用户明确说别查的反向规则。
-        if (!RagTriggerRule.needsKnowledge(userText)) {
-            log.debug("RAG 管道跳过：'{}' 不涉及知识库主题", KnowledgeHitRenderer.brief(userText));
-            return;
-        }
+        // 2026-12-07：删掉「校园词白名单」这一层（原 RagTriggerRule.needsKnowledge）。
+        // 它挡的是「看起来不像校园问题」，不是「不该查」：白名单列不全（历史上补过"学校/校园/班级"）、
+        // 换个说法就失效、且与私有库里的非校园资料（技术文档等）直接冲突。
+        // 参考 RAGFlow（Agentic，8 工具）与 Dify（knowledge_retrieval 节点无条件执行），两者都无关键词门控。
+        // 现在只保留上面那道寒暄门：不是寒暄就检索。检索为空仍由 NOT_FOUND_TEMPLATE 处理，本次不动。
         try {
             Integer userId = conversation.getUserId();
             if (userId == null) {
