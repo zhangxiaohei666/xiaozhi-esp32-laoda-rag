@@ -227,7 +227,7 @@ function Start-XzService {
     #   同时，用 setx / 系统属性设的变量只进注册表，已登录会话的环境块不会刷新，
     #   子进程直接 System.getenv() 会拿到 null（表现为 embedding 401、邮箱验证码发不出）。
     # 优先级：先 User，没有再用 Machine。
-    foreach ($__k in 'aliqwen-api', 'deepseek-api', 'EMAIL_SMTP_USERNAME', 'EMAIL_SMTP_PASSWORD') {
+    foreach ($__k in 'aliqwen-api', 'deepseek-api', 'EMAIL_SMTP_USERNAME', 'EMAIL_SMTP_PASSWORD', 'JWT_SECRET_KEY') {
         $__v = [Environment]::GetEnvironmentVariable($__k, 'User')
         if (-not $__v) { $__v = [Environment]::GetEnvironmentVariable($__k, 'Machine') }
         if ($__v) {

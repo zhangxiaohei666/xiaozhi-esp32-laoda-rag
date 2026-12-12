@@ -245,18 +245,21 @@ public class Conversation extends ConversationIdentifier {
         // 2026-12-05 管道化：指令文案按模式区分。管道模式下资料已由代码查好并注入，
         // 再命令模型"必须先调 knowledge_search"会指向一个已停止注册的工具，
         // 且与上方注入的资料互相矛盾（详见 RagTriggerRule.HINT_PIPELINE 的注释）。
-        boolean pipeline = context != null && context.ragPipelineMode();
-        String triggerHint = triggerHintOfLastUserMessage(pipeline);
-        if (!triggerHint.isEmpty()) {
-            result.add(new SystemMessage(triggerHint));
-        }
+        // 2026-12-13：删掉「校园词触发的强制检索指令」这一层（原 RagTriggerRule.hintFor）。
+        //
+        // 历史：2026-11-29 加这层是因为 Agentic 模式下模型只有 29.6% 会主动检索，
+        // 于是代码判定"涉本校事实"就往末尾塞一句「必须先调 knowledge_search」。
+        //
+        // 为什么现在删：
+        //   1. 管道化后每轮无条件注入资料，检索已经 100% 发生，这句指令失去作用对象；
+        //   2. 它依赖的 knowledge_search 工具已下线（T1 关闭），指令指向不存在的工具；
+        //   3. 它靠 60+ 校园词白名单判定，白名单列不全、换个说法就失效，
+        //      还和私有库里的非校园资料（技术文档等）冲突；
+        //   4. 参考 RAGFlow（Agentic，8 工具）与 Dify（knowledge_retrieval 无条件执行），
+        //      两者都不做关键词门控。
+        //
+        // 方法本体（RagTriggerRule.needsKnowledge / hintFor / CAMPUS_ENTITIES）**保留**，只删调用。
         List<Message> assembled = new ArrayList<>(result.stream().map(UserMessageAssembler::assemble).toList());
-        if (!triggerHint.isEmpty() && !pipeline) {
-            // 双保险：实测只靠末尾 SystemMessage 时，qwen-flash 会"口头答应查"却不发 tool_call
-            // （27 条约 8 条如此）。再在用户消息前加一个短命令 —— user 角色的指令权重高于末尾 system。
-            // 管道模式不加：资料已经在手上了，前缀写「先查知识库再答」与事实冲突。
-            markLastUserMessage(assembled);
-        }
         return assembled;
     }
 
