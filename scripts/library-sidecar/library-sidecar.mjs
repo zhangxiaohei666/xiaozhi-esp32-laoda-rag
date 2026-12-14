@@ -20,10 +20,14 @@
  *   2. token 100 分钟过期，提前 10 分钟自动换新
  *   3. 每 15 分钟心跳访问一次 CAS 入口
  *   4. cookie 落盘，进程重启后自动恢复
+ *   5. 卡在 CAS 登录页（需要验证码）＝自动重试注定失败：停止快速重试、每小时
+ *      提醒/重试一次、30 分钟后释放浏览器省内存；人工登录成功即自动恢复
  *
- * ⚠️ 安全：只绑 127.0.0.1；token 只在内存；账号密码从环境变量读，永不打印。
+ * ⚠️ 安全：只绑 127.0.0.1；JWT token 只在内存（等效凭据 CAS cookie 落盘在
+ *          data/library/cookies.json，单用户机器上接受）；账号密码从环境变量读，永不打印。
  */
 import { chromium } from 'playwright';
+import { spawn } from 'node:child_process';
 import http from 'node:http';
 import fs from 'node:fs';
 import path from 'node:path';
@@ -45,8 +49,17 @@ const LOG_DIR = process.env.LIBRARY_LOG_DIR || path.join(PROJECT_ROOT, 'logs');
 const LOG_FILE = path.join(LOG_DIR, 'library-sidecar.log');
 
 const RENEW_BEFORE_MS = 10 * 60 * 1000;   // token 提前 10 分钟续期
-const HEARTBEAT_MS = 15 * 60 * 1000;      // 心跳 15 分钟：CAS 的 TGT 空闲超时较短，30 分钟实测会掉线
+const HEARTBEAT_MS = Number(process.env.LIBRARY_HEARTBEAT_MS || 15 * 60 * 1000); // 心跳 15 分钟（LIBRARY_HEARTBEAT_MS 可覆盖，测试用）
 const LOGIN_WAIT_MS = 10 * 60 * 1000;     // 人工登录最多等 10 分钟
+
+// ── 「必须人工登录」的退避策略（2026-12-13）──
+// 页面停在 CAS 登录表单 = 需要图形验证码，自动重试永远不可能成功。
+// 旧版把它当瞬时故障无限快速重试（每 15 分钟轰 4 次 CAS），7 个 Chrome 进程常驻空转约 600 MB。
+// 即使误判（如 CAS 故障页 URL 恰好也是 /cas/login），每小时一次的兜底重试仍能自动恢复。
+const CAS_LOGIN_PATTERN = /\/cas\/login/i;          // CAS 登录页 URL 特征
+const STUCK_RETRY_MS = 60 * 60 * 1000;              // 卡住后：心跳降频为每小时试 1 次
+const STUCK_NOTIFY_INTERVAL_MS = 60 * 60 * 1000;    // 卡住后：系统提醒每小时最多 1 条
+const STUCK_RELEASE_BROWSER_MS = Number(process.env.LIBRARY_STUCK_RELEASE_MS || 30 * 60 * 1000);
 
 const ACCOUNT = process.env.NY_ACCOUNT || process.env['ny-zhanghao'] || '';
 const PASSWORD = process.env.NY_PASSWORD || process.env['ny-mima'] || '';
@@ -61,6 +74,30 @@ function log(...args) {
   console.log(line);
   try {
     fs.appendFileSync(LOG_FILE, line + '\n');
+  } catch {}
+}
+
+// ============ 系统通知（Windows 气泡） ============
+// Toast 通知需要应用包身份（0x80073D54），普通 node 进程拿不到，所以用 NotifyIcon 气泡。
+// 失败一律吞掉：通知只是提醒手段，绝不能影响登录主流程。
+function notifyHuman(title, message) {
+  const script = `
+Add-Type -AssemblyName System.Windows.Forms
+Add-Type -AssemblyName System.Drawing
+$n = New-Object System.Windows.Forms.NotifyIcon
+$n.Icon = [System.Drawing.SystemIcons]::Warning
+$n.Visible = $true
+$n.ShowBalloonTip(20000, '${title.replace(/'/g, "''")}', '${message.replace(/'/g, "''")}', [System.Windows.Forms.ToolTipIcon]::Warning)
+Start-Sleep -Seconds 6
+$n.Dispose()`;
+  try {
+    const child = spawn('powershell.exe', ['-NoProfile', '-Command', script], {
+      stdio: 'ignore',
+      windowsHide: true,
+      detached: true,
+    });
+    child.on('error', () => {});
+    child.unref();
   } catch {}
 }
 
@@ -80,6 +117,11 @@ let loginRequired = false;
 let humanLoginUntil = 0;
 let lastRenewAt = 0;
 let renewing = null;
+// ── 人工登录等待模式（退避）状态：任何一次登录成功在 applyToken 里统一清零 ──
+let casStuckSince = 0;       // 首次确认「卡在 CAS 登录页」的时刻（0 = 未卡住）
+let lastStuckAttemptAt = 0;  // 卡住期间最后一次实际尝试续期的时刻（心跳降频用）
+let lastStuckNotifyAt = 0;   // 上次发系统通知的时刻（限流用）
+let browserReleased = false; // 卡住期间是否已释放浏览器
 
 // ============ 工具 ============
 function readJwtExp(jwt) {
@@ -251,6 +293,11 @@ async function getToken() {
   if (token && tokenExpAt - Date.now() > RENEW_BEFORE_MS) {
     return { token, expiresAt: tokenExpAt, loginRequired: false };
   }
+  // 卡在 CAS 登录页时快速失败，别让 Java 调用干等 30 秒：
+  // 页面不会自己变出验证码，renewToken 注定失败（每小时的心跳兜底仍会自动重试）
+  if (casStuckSince > 0 && !token) {
+    return { token: null, expiresAt: 0, loginRequired: true, message: '需要人工重新登录（验证码）' };
+  }
   await renewToken();
   if (token && tokenExpAt - Date.now() > 0) {
     return { token, expiresAt: tokenExpAt, loginRequired: false };
@@ -269,6 +316,35 @@ async function getToken() {
  */
 async function heartbeat() {
   try {
+    // 人正在有头窗口里填表时心跳必须闭嘴：goto 跳走页面 = 前功尽弃
+    if (Date.now() < humanLoginUntil) {
+      log(`人工登录保护期内，跳过本次心跳（还剩 ${Math.round((humanLoginUntil - Date.now()) / 60000)} 分钟）`);
+      return;
+    }
+
+    // ── 情况 C：卡在 CAS 登录页（需要验证码）──
+    // 自动重试注定失败：每小时兜底试 1 次（防误判，如 CAS 短暂故障），其余时间什么都不做。
+    // 这个块必须在 ensureBrowser 之前：浏览器已释放时，不能又被自动拉起来空转。
+    if (casStuckSince > 0) {
+      if (Date.now() - lastStuckAttemptAt < STUCK_RETRY_MS) {
+        log(`卡在 CAS 登录页（已 ${Math.round((Date.now() - casStuckSince) / 60000)} 分钟），等待人工登录，每小时兜底重试`);
+        maybeReleaseBrowser();
+        return;
+      }
+      log('卡住已满 1 小时：兜底重试一次（防误判；浏览器被释放时会短暂重建）…');
+      lastStuckAttemptAt = Date.now();
+      browserReleased = false;   // renewToken → ensureBrowser 可能重建浏览器
+      const t = await renewToken({ waitMs: 25000 }).catch(() => null);
+      if (t) return;             // applyToken 已清卡住状态
+      if (isStuckOnCasLoginPage()) {
+        enterStuckMode();        // still 卡住：maybeReleaseBrowser 会立刻关掉刚重建的浏览器
+      } else {
+        log('兜底重试仍失败，但页面不在登录页了 —— 下个心跳按正常节奏处理');
+        casStuckSince = 0;
+      }
+      return;
+    }
+
     await ensureBrowser();
 
     const leftMs = tokenExpAt - Date.now();
@@ -300,6 +376,8 @@ async function heartbeat() {
     // ── 情况 B：token 快过期（或已过期）──
     // 必须清掉页面里的旧 token，否则前端认为已登录、不会走 CAS 换新的
     log(`心跳：token 剩 ${Math.max(0, Math.round(leftMs / 60000))} 分钟，开始强制续期…`);
+    casStuckSince = 0;           // 新一轮强制续期开始，退出卡住模式（本轮结果见下面）
+    browserReleased = false;     // 心跳走到了这里说明浏览器还活着，释放标志复位
     const t = await forceRelogin({ waitMs: 30000 });
 
     if (t) {
@@ -312,8 +390,12 @@ async function heartbeat() {
 
     loginRequired = true;
     log('❌ 心跳续期失败：CAS 会话可能已失效');
-    log('   若持续失败，请执行: start-library.ps1 relogin（在项目 .run 目录下）');
-    await quickRetry();
+    if (isStuckOnCasLoginPage()) {
+      enterStuckMode();
+    } else {
+      log('   若持续失败，请执行: start-library.ps1 relogin（在项目 .run 目录下）');
+      await quickRetry();
+    }
   } catch (e) {
     log('心跳异常:', e.message);
   }
@@ -389,12 +471,65 @@ function fmtTime(ms) {
   return new Date(ms).toLocaleTimeString('zh-CN', { hour12: false });
 }
 
+// ── 卡登录页检测 + 退避进入 ──
+
+/** 页面是否停在 CAS 登录表单（需要人输验证码，自动重试不可能成功） */
+function isStuckOnCasLoginPage() {
+  try {
+    return CAS_LOGIN_PATTERN.test(page?.url() || '');
+  } catch {
+    return false;
+  }
+}
+
+/**
+ * 确认卡住后的处理：记状态、发通知（限流每小时 1 条）、到点释放浏览器。
+ *
+ * <p>安全网：万一 URL 特征误判（CAS 故障页恰好也是 /cas/login），下面的每小时
+ * 兜底重试仍会走 {@link renewToken}，CAS 恢复后自动退出卡住模式 —— 不会死锁。
+ */
+function enterStuckMode() {
+  const already = casStuckSince > 0;
+  if (!already) {
+    casStuckSince = Date.now();
+    lastStuckAttemptAt = Date.now();   // 刚失败过一次，第一次兜底重试从现在起算 1 小时
+    log('🧭 检测到页面卡在 CAS 登录页：需要人工输入验证码，停止快速重试（每小时兜底试 1 次）');
+  }
+  if (Date.now() - lastStuckNotifyAt > STUCK_NOTIFY_INTERVAL_MS) {
+    const msg = '图书馆登录已过期，需要重新输入验证码。打开 http://127.0.0.1:8790/ 点登录，或执行 start-library.ps1 relogin';
+    notifyHuman('图书馆侧车需要人工登录', msg);
+    log('📢 已发送系统通知提醒人工登录');
+    lastStuckNotifyAt = Date.now();
+  }
+  maybeReleaseBrowser();
+}
+
+/** 卡住超过阈值后释放浏览器省内存；/relogin 会自动重新拉起 */
+function maybeReleaseBrowser() {
+  if (browserReleased || casStuckSince === 0) return;
+  if (Date.now() - casStuckSince > STUCK_RELEASE_BROWSER_MS) {
+    log(`卡住已超过 ${Math.round(STUCK_RELEASE_BROWSER_MS / 60000)} 分钟，释放浏览器省内存（下次人工登录会自动重启）`);
+    // 先同步置空引用再异步关闭：置空晚于 close 的话，回调可能把
+    // 人工登录刚拉起的新浏览器引用覆盖成 null（竞态）
+    const ctx = context;
+    context = null;
+    page = null;
+    browserReleased = true;
+    ctx?.close().catch(() => {});
+  }
+}
+
 /**
  * 快速重试：心跳失败后不等 30 分钟，先连续试几次。
  * 网络抖动、CAS 短暂抽风都可能在几十秒内恢复。
  */
 async function quickRetry() {
   for (let i = 1; i <= 3; i++) {
+    // 卡在 CAS 登录页 = 需要验证码，快速重试只是空转，交回给心跳的每小时兜底
+    if (casStuckSince > 0) {
+      log('检测到卡在 CAS 登录页，停止快速重试');
+      return;
+    }
     await new Promise((r) => setTimeout(r, i * 60 * 1000));
     if (token && tokenExpAt > Date.now() + RENEW_BEFORE_MS) {
       return;
@@ -404,6 +539,11 @@ async function quickRetry() {
       await renewToken({ waitMs: 25000 });
     } catch (e) {
       log(`重试 ${i} 失败:`, e.message);
+    }
+    // 重试也卡在登录页 = 后面几次同样注定失败，直接进入卡住模式（顺便发提醒）
+    if (!token && isStuckOnCasLoginPage()) {
+      enterStuckMode();
+      return;
     }
   }
 }
@@ -437,6 +577,11 @@ async function openBrowserForManual({ watchMs = 180000 } = {}) {
     page = null;
   }
   loginRequired = true;
+  // 人工介入 = 退出卡住模式：退避、限流、释放标志全部复位
+  casStuckSince = 0;
+  lastStuckAttemptAt = 0;
+  lastStuckNotifyAt = 0;
+  browserReleased = false;
   humanLoginUntil = Date.now() + watchMs;   // 让心跳在人工操作期间闭嘴
   await ensureBrowser({ headed: true });
 
@@ -518,6 +663,12 @@ async function manualLogin({ blocking = false } = {}) {
     page = null;
   }
   loginRequired = true;
+  // 人工介入 = 退出卡住模式；保护期内心跳闭嘴，避免打断输验证码
+  casStuckSince = 0;
+  lastStuckAttemptAt = 0;
+  lastStuckNotifyAt = 0;
+  browserReleased = false;
+  humanLoginUntil = Date.now() + LOGIN_WAIT_MS;
   await ensureBrowser({ headed: true });
 
   log('打开 CAS 登录页…');
@@ -601,12 +752,18 @@ async function manualLogin({ blocking = false } = {}) {
   return { pending: true };
 }
 
-/** 统一更新 token 状态 */
+/** 统一更新 token 状态：登录成功 = 万事大吉，退避/释放状态在这里统一清零 */
 function applyToken(t) {
   token = t;
   tokenExpAt = readJwtExp(t) || Date.now() + 100 * 60 * 1000;
   loginRequired = false;
   lastRenewAt = Date.now();
+  if (casStuckSince > 0 || browserReleased) {
+    log('✅ 已恢复登录，退出卡住模式（心跳恢复 15 分钟正常节奏）');
+  }
+  casStuckSince = 0;
+  lastStuckAttemptAt = 0;
+  browserReleased = false;
   const leftMin = Math.round((tokenExpAt - Date.now()) / 60000);
   log(`token 已更新，剩余 ${leftMin} 分钟`);
 }
@@ -676,7 +833,9 @@ const CONTROL_PANEL_HTML = `<!DOCTYPE html>
     <br>
     <b>什么时候需要重新登录</b><br>
     · 重启电脑后　· 关掉侧车的浏览器后<br>
-    · 状态显示 <span class="bad">未登录</span> 或调用图书馆功能报「服务未登录」时
+    · 状态显示 <span class="bad">未登录</span> 或调用图书馆功能报「服务未登录」时<br>
+    · 侧车检测到卡在 CAS 登录页时会自动发 Windows 通知、停止空转重试，<br>
+    &nbsp;&nbsp;30 分钟后还会释放浏览器省内存 —— 点上面的按钮重新登录即可自动恢复
   </div>
 </div>
 
@@ -910,6 +1069,10 @@ const server = http.createServer(async (req, res) => {
       loginRequired,
       lastRenewAt,
       cookieFileExists: fs.existsSync(COOKIE_FILE),
+      // 退避状态（2026-12-13）：卡在 CAS 登录页等待人工时的可见性
+      casStuck: casStuckSince > 0,
+      casStuckMinutes: casStuckSince ? Math.round((Date.now() - casStuckSince) / 60000) : 0,
+      browserReleased,
     });
   }
 
